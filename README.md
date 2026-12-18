@@ -66,7 +66,7 @@ Locker 需要配合 **Shizuku** 使用以获得必要的系统权限。
 
 * **Architecture**: MVVM
 * **Tech Stack**: Jetpack Compose, Coroutines, Shizuku API
-* **Compatibility**: Android 11+ (Recommended Android 14/15)
+* **Compatibility**: Android 12+ (`minSdk 31`, target Android 17 / API 37)
 ---
 
 ## 📝 ToDo

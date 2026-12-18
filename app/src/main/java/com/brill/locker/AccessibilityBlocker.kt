@@ -1,64 +1,91 @@
 package com.brill.locker
 
 import android.accessibilityservice.AccessibilityService
+import android.content.Intent
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 class AccessibilityBlocker : AccessibilityService() {
 
     companion object {
-        var isBlocking = false
-        var isServiceConnected = false
-    }
+        private const val SYSTEM_UI_PACKAGE = "com.android.systemui"
+        private const val ANDROID_FRAMEWORK_PACKAGE = "android"
 
-    override fun onServiceConnected() {
-        super.onServiceConnected()
-        isServiceConnected = true
-    }
+        private val ALLOWED_SYSTEM_UI_KEYWORDS = listOf(
+            "GlobalActions",
+            "Keyguard",
+            "VolumeDialog",
+            "Biometric"
+        )
 
-    override fun onUnbind(intent: android.content.Intent?): Boolean {
-        isServiceConnected = false
-        return super.onUnbind(intent)
-    }
+        @Volatile
+        var isBlocking: Boolean = false
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (!isBlocking || event == null) return
+        private val _isConnectedFlow = MutableStateFlow(false)
+        val isConnectedFlow: StateFlow<Boolean> = _isConnectedFlow.asStateFlow()
 
-        // 1. 原有的：防止下拉通知栏
-        if (event.packageName?.toString() == "com.android.systemui") {
-            // 注意：这里不能无脑屏蔽 systemui，否则音量调节和关机菜单也会失效
-            // 只有当它是“通知栏展开”等特定行为时才屏蔽，但为了简单，
-            // 只要在锁定模式下，下拉栏一律弹回。
-            performGlobalAction(GLOBAL_ACTION_HOME)
-            return
-        }
+        val isServiceConnected: Boolean
+            get() = _isConnectedFlow.value
 
-        // 2. [新增] 防语音助手/其他App启动
-        // 监听窗口状态变化
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            val pkgName = event.packageName?.toString() ?: return
-
-            // 白名单：
-            // 1. com.brill.locker (自己)
-            // 2. com.android.systemui (系统界面，如音量条、关机菜单，必须放行，否则手机没法用)
-            // 3. android (系统框架)
-            if (pkgName != packageName &&
-                pkgName != "com.android.systemui" &&
-                pkgName != "android") {
-
-                // 发现“非法入侵者”！
-                // 执行回主页操作（因为 Locker 是默认桌面，所以回主页=回 Locker）
-                performGlobalAction(GLOBAL_ACTION_HOME)
+        internal fun isAllowedSystemUiClass(className: String?): Boolean {
+            if (className.isNullOrEmpty()) return false
+            return ALLOWED_SYSTEM_UI_KEYWORDS.any { keyword ->
+                className.contains(keyword, ignoreCase = true)
             }
         }
     }
 
+    private fun isEffectivelyBlocking(): Boolean {
+        return LockViewModel.isLockActive(this, isBlocking)
+    }
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        _isConnectedFlow.value = true
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        _isConnectedFlow.value = false
+        return super.onUnbind(intent)
+    }
+
+    override fun onDestroy() {
+        _isConnectedFlow.value = false
+        super.onDestroy()
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event == null || !isEffectivelyBlocking()) return
+
+        if (event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+
+        val pkgName = event.packageName?.toString() ?: return
+
+        if (pkgName == SYSTEM_UI_PACKAGE) {
+            val className = event.className?.toString()
+            if (isAllowedSystemUiClass(className)) {
+                return
+            }
+            // Dismiss notification shade / quick settings without breaking power menu, keyguard, or volume dialog
+            performGlobalAction(GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE)
+            performGlobalAction(GLOBAL_ACTION_HOME)
+            return
+        }
+
+        if (pkgName != packageName && pkgName != ANDROID_FRAMEWORK_PACKAGE) {
+            performGlobalAction(GLOBAL_ACTION_HOME)
+        }
+    }
+
     override fun onInterrupt() {
-        isServiceConnected = false
+        // Feedback interruption only — service remains connected until onUnbind/onDestroy.
     }
 
     override fun onKeyEvent(event: KeyEvent): Boolean {
-        if (!isBlocking) return false
+        if (!isEffectivelyBlocking()) return false
 
         val action = event.action
         val keyCode = event.keyCode
@@ -68,7 +95,7 @@ class AccessibilityBlocker : AccessibilityService() {
                 KeyEvent.KEYCODE_BACK,
                 KeyEvent.KEYCODE_APP_SWITCH,
                 KeyEvent.KEYCODE_SEARCH,
-                KeyEvent.KEYCODE_ASSIST, // 屏蔽语音助手按键
+                KeyEvent.KEYCODE_ASSIST,
                 KeyEvent.KEYCODE_VOICE_ASSIST -> return true
             }
         }
