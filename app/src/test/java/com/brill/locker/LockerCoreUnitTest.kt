@@ -275,4 +275,47 @@ class LockerCoreUnitTest {
         assertEquals("120 : 00", formatCountdown(7200L))
         assertEquals("10 : 00", LockStateManager.formatCountdown(600L))
     }
+
+    // --- OOBE step navigation & destination routing tests ---
+
+    @Test
+    fun oobeStepHelpers_clampAndNavigateWithinBounds() {
+        assertEquals(OOBE_STEP_WELCOME, clampOobeStep(-10))
+        assertEquals(OOBE_STEP_WELCOME, clampOobeStep(0))
+        assertEquals(OOBE_STEP_ACCESSIBILITY, clampOobeStep(1))
+        assertEquals(OOBE_STEP_OPTIONAL, clampOobeStep(2))
+        assertEquals(OOBE_STEP_OPTIONAL, clampOobeStep(99))
+
+        assertEquals(OOBE_STEP_ACCESSIBILITY, nextOobeStep(OOBE_STEP_WELCOME))
+        assertEquals(OOBE_STEP_OPTIONAL, nextOobeStep(OOBE_STEP_ACCESSIBILITY))
+        assertEquals(OOBE_STEP_OPTIONAL, nextOobeStep(OOBE_STEP_OPTIONAL))
+        assertEquals(OOBE_STEP_WELCOME, previousOobeStep(OOBE_STEP_WELCOME))
+        assertEquals(OOBE_STEP_WELCOME, previousOobeStep(OOBE_STEP_ACCESSIBILITY))
+        assertEquals(OOBE_STEP_ACCESSIBILITY, previousOobeStep(OOBE_STEP_OPTIONAL))
+
+        assertFalse(isLastOobeStep(OOBE_STEP_WELCOME))
+        assertFalse(isLastOobeStep(OOBE_STEP_ACCESSIBILITY))
+        assertTrue(isLastOobeStep(OOBE_STEP_OPTIONAL))
+        assertTrue(isLastOobeStep(10))
+    }
+
+    @Test
+    fun resolveAppDestination_lockAlwaysTakesPriorityOverOobeAndSetup() {
+        assertEquals(
+            AppDestination.LOCK,
+            resolveAppDestination(isLocked = true, isOobeCompleted = false)
+        )
+        assertEquals(
+            AppDestination.LOCK,
+            resolveAppDestination(isLocked = true, isOobeCompleted = true)
+        )
+        assertEquals(
+            AppDestination.OOBE,
+            resolveAppDestination(isLocked = false, isOobeCompleted = false)
+        )
+        assertEquals(
+            AppDestination.SETUP,
+            resolveAppDestination(isLocked = false, isOobeCompleted = true)
+        )
+    }
 }

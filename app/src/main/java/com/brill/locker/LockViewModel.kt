@@ -39,6 +39,9 @@ class LockViewModel(application: Application) : AndroidViewModel(application) {
     var isShizukuPermissionGranted by mutableStateOf(false)
         private set
 
+    var isOobeCompleted by mutableStateOf(LockStateManager.isOobeCompleted(application))
+        private set
+
     private var _isShizukuStrictEnabled by mutableStateOf(true)
     val isShizukuStrictEnabled: Boolean
         get() = _isShizukuStrictEnabled
@@ -179,6 +182,15 @@ class LockViewModel(application: Application) : AndroidViewModel(application) {
 
     fun requestShizukuPermission() {
         ShizukuHelper.requestPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
+    }
+
+    fun completeOobe() {
+        LockStateManager.setOobeCompleted(getApplication(), true)
+        isOobeCompleted = true
+    }
+
+    fun reopenOobe() {
+        isOobeCompleted = false
     }
 
     private fun checkLockState() {

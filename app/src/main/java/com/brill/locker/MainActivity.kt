@@ -1,10 +1,7 @@
 package com.brill.locker
 
 import android.content.Context
-import android.content.Intent
 import android.os.Bundle
-import android.provider.Settings
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -12,6 +9,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -143,25 +142,32 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun AppContent(viewModel: LockViewModel) {
-    val isLocked = viewModel.isLocked
+    when (
+        resolveAppDestination(
+            isLocked = viewModel.isLocked,
+            isOobeCompleted = viewModel.isOobeCompleted,
+        )
+    ) {
+        AppDestination.LOCK -> LockScreen(
+            seconds = viewModel.timeLeftSeconds,
+            isLocked = true,
+        )
 
-    if (!isLocked) {
-        SetupScreen(
-            onStart = { minutes -> viewModel.startLock(minutes) },
+        AppDestination.OOBE -> OobeScreen(
             isAccessibilityReady = viewModel.isAccessibilityReady,
             isDndPermissionGranted = viewModel.isDndPermissionGranted,
             isShizukuAvailable = viewModel.isShizukuAvailable,
             isShizukuPermissionGranted = viewModel.isShizukuPermissionGranted,
             isShizukuStrictEnabled = viewModel.isShizukuStrictEnabled,
-            effectiveMode = viewModel.effectiveMode,
             onRequestShizukuPermission = { viewModel.requestShizukuPermission() },
             onToggleShizukuStrict = { enabled -> viewModel.setShizukuStrictEnabled(enabled) },
+            onComplete = { viewModel.completeOobe() },
         )
-    } else {
-        LockScreen(
-            seconds = viewModel.timeLeftSeconds,
-            activeLockMode = viewModel.activeLockMode,
-            isLocked = isLocked,
+
+        AppDestination.SETUP -> SetupScreen(
+            onStart = { minutes -> viewModel.startLock(minutes) },
+            isAccessibilityReady = viewModel.isAccessibilityReady,
+            onReopenOobe = { viewModel.reopenOobe() },
         )
     }
 }
@@ -170,13 +176,7 @@ fun AppContent(viewModel: LockViewModel) {
 fun SetupScreen(
     onStart: (Int) -> Unit,
     isAccessibilityReady: Boolean,
-    isDndPermissionGranted: Boolean,
-    isShizukuAvailable: Boolean,
-    isShizukuPermissionGranted: Boolean,
-    isShizukuStrictEnabled: Boolean,
-    effectiveMode: LockMode,
-    onRequestShizukuPermission: () -> Unit,
-    onToggleShizukuStrict: (Boolean) -> Unit,
+    onReopenOobe: () -> Unit,
 ) {
     var selectedMinutes by rememberSaveable { mutableIntStateOf(DEFAULT_MINUTES) }
     val context = LocalContext.current
@@ -225,13 +225,7 @@ fun SetupScreen(
                         selectedMinutes = selectedMinutes,
                         onStart = onStart,
                         isAccessibilityReady = isAccessibilityReady,
-                        isDndPermissionGranted = isDndPermissionGranted,
-                        isShizukuAvailable = isShizukuAvailable,
-                        isShizukuPermissionGranted = isShizukuPermissionGranted,
-                        isShizukuStrictEnabled = isShizukuStrictEnabled,
-                        effectiveMode = effectiveMode,
-                        onRequestShizukuPermission = onRequestShizukuPermission,
-                        onToggleShizukuStrict = onToggleShizukuStrict,
+                        onReopenOobe = onReopenOobe,
                         context = context,
                         compact = true,
                     )
@@ -273,13 +267,7 @@ fun SetupScreen(
                     selectedMinutes = selectedMinutes,
                     onStart = onStart,
                     isAccessibilityReady = isAccessibilityReady,
-                    isDndPermissionGranted = isDndPermissionGranted,
-                    isShizukuAvailable = isShizukuAvailable,
-                    isShizukuPermissionGranted = isShizukuPermissionGranted,
-                    isShizukuStrictEnabled = isShizukuStrictEnabled,
-                    effectiveMode = effectiveMode,
-                    onRequestShizukuPermission = onRequestShizukuPermission,
-                    onToggleShizukuStrict = onToggleShizukuStrict,
+                    onReopenOobe = onReopenOobe,
                     context = context,
                     compact = isCompactHeight,
                 )
@@ -345,13 +333,7 @@ private fun SetupActionSection(
     selectedMinutes: Int,
     onStart: (Int) -> Unit,
     isAccessibilityReady: Boolean,
-    isDndPermissionGranted: Boolean,
-    isShizukuAvailable: Boolean,
-    isShizukuPermissionGranted: Boolean,
-    isShizukuStrictEnabled: Boolean,
-    effectiveMode: LockMode,
-    onRequestShizukuPermission: () -> Unit,
-    onToggleShizukuStrict: (Boolean) -> Unit,
+    onReopenOobe: () -> Unit,
     context: Context,
     compact: Boolean,
 ) {
@@ -362,13 +344,6 @@ private fun SetupActionSection(
     val attentionTonalColors = MochiButtonDefaults.colors(MochiButtonStyle.Tonal).copy(
         container = ColorLightPink,
         content = Color.White,
-    )
-    val subtleTonalColors = MochiButtonDefaults.colors(MochiButtonStyle.Tonal).copy(
-        container = ColorMainPink.copy(alpha = 0.14f),
-        content = ColorTextPrimary,
-    )
-    val subtleToggleColors = MochiButtonDefaults.colors(MochiButtonStyle.Text).copy(
-        content = if (isShizukuStrictEnabled) ColorMainPink else ColorTextSecondary,
     )
 
     MochiButton(
@@ -391,128 +366,46 @@ private fun SetupActionSection(
 
     Spacer(modifier = Modifier.height(if (compact) 12.dp else 20.dp))
 
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 10.dp),
-    ) {
-        if (!isAccessibilityReady) {
-            MochiButton(
-                onClick = {
-                    try {
-                        context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                    } catch (_: Exception) {
-                        Toast.makeText(context, "无法打开无障碍设置", Toast.LENGTH_SHORT).show()
-                    }
-                },
-                style = MochiButtonStyle.Tonal,
-                colors = attentionTonalColors,
-                minHeight = 40.dp,
-                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
-            ) {
-                Text(
-                    text = "开启无障碍服务",
-                    style = MochiTheme.textStyles.labelMedium.copy(
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    ),
-                )
-            }
+    if (!isAccessibilityReady) {
+        MochiButton(
+            onClick = { openAccessibilitySettings(context) },
+            style = MochiButtonStyle.Tonal,
+            colors = attentionTonalColors,
+            minHeight = 40.dp,
+            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
+        ) {
             Text(
-                text = "只需开启无障碍即可专注（重启后自动生效）",
-                color = ColorTextSecondary,
-                style = MochiTheme.textStyles.bodySmall.copy(
-                    fontSize = 12.sp,
-                    textAlign = TextAlign.Center,
-                ),
-            )
-        } else {
-            val statusText = when (effectiveMode) {
-                LockMode.SHIZUKU_STRICT -> "Shizuku 强力模式 · 已就绪"
-                LockMode.ACCESSIBILITY -> "纯无障碍模式 · 已就绪"
-            }
-            Text(
-                text = statusText,
-                color = ColorMainPink,
-                style = MochiTheme.textStyles.bodySmall.copy(
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    textAlign = TextAlign.Center,
+                text = "开启无障碍服务",
+                style = MochiTheme.textStyles.labelMedium.copy(
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
                 ),
             )
         }
-
-        if (!isDndPermissionGranted) {
-            MochiButton(
-                onClick = {
-                    try {
-                        context.startActivity(
-                            Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)
-                        )
-                    } catch (_: Exception) {
-                        Toast.makeText(context, "无法打开勿扰权限设置", Toast.LENGTH_SHORT).show()
-                    }
-                },
-                style = MochiButtonStyle.Tonal,
-                colors = subtleTonalColors,
-                minHeight = 38.dp,
-                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 7.dp),
-            ) {
-                Text(
-                    text = "开启勿扰静音（可选）",
-                    style = MochiTheme.textStyles.labelMedium.copy(
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                    ),
+    } else {
+        val interactionSource = remember { MutableInteractionSource() }
+        Text(
+            text = "已就绪",
+            color = ColorMainPink,
+            style = MochiTheme.textStyles.bodySmall.copy(
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                textAlign = TextAlign.Center,
+            ),
+            modifier = Modifier
+                .clickable(
+                    interactionSource = interactionSource,
+                    indication = null,
+                    onClick = onReopenOobe,
                 )
-            }
-        }
-
-        if (isShizukuAvailable) {
-            if (!isShizukuPermissionGranted) {
-                MochiButton(
-                    onClick = onRequestShizukuPermission,
-                    style = MochiButtonStyle.Tonal,
-                    colors = subtleTonalColors,
-                    minHeight = 38.dp,
-                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 7.dp),
-                ) {
-                    Text(
-                        text = "授权 Shizuku（强力模式）",
-                        style = MochiTheme.textStyles.labelMedium.copy(
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                        ),
-                    )
-                }
-            } else {
-                MochiButton(
-                    onClick = { onToggleShizukuStrict(!isShizukuStrictEnabled) },
-                    style = MochiButtonStyle.Text,
-                    colors = subtleToggleColors,
-                    minHeight = 34.dp,
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                ) {
-                    Text(
-                        text = if (isShizukuStrictEnabled) {
-                            "Shizuku 强力模式：开"
-                        } else {
-                            "Shizuku 强力模式：关"
-                        },
-                        style = MochiTheme.textStyles.labelMedium.copy(
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                        ),
-                    )
-                }
-            }
-        }
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+        )
     }
 }
 
 @Composable
 fun LockScreen(
     seconds: Long,
-    activeLockMode: LockMode,
     isLocked: Boolean = true,
 ) {
     BackHandler(enabled = isLocked) {}
@@ -559,18 +452,6 @@ fun LockScreen(
                     fontSize = 16.sp,
                     letterSpacing = 4.sp,
                 ),
-            )
-            Text(
-                text = when (activeLockMode) {
-                    LockMode.SHIZUKU_STRICT -> "Shizuku 强力模式"
-                    LockMode.ACCESSIBILITY -> "纯无障碍模式"
-                },
-                color = ColorTextSecondary.copy(alpha = 0.7f),
-                style = MochiTheme.textStyles.bodySmall.copy(
-                    fontSize = 12.sp,
-                    textAlign = TextAlign.Center,
-                ),
-                modifier = Modifier.padding(top = 8.dp),
             )
         }
     }

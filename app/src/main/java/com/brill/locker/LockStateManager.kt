@@ -30,6 +30,7 @@ object LockStateManager {
     internal const val KEY_UNLOCK_TIMESTAMP = "unlock_timestamp"
     private const val KEY_ACTIVE_LOCK_MODE = "active_lock_mode"
     private const val KEY_SHIZUKU_STRICT_ENABLED = "shizuku_strict_enabled"
+    internal const val KEY_OOBE_COMPLETED = "oobe_completed"
     private const val KEY_ORIGINAL_PKG = "original_pkg"
     private const val KEY_ORIGINAL_CLS = "original_cls"
     private const val KEY_ORIGINAL_INTERRUPTION_FILTER = "original_interruption_filter"
@@ -122,6 +123,16 @@ object LockStateManager {
     fun setShizukuStrictEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit {
             putBoolean(KEY_SHIZUKU_STRICT_ENABLED, enabled)
+        }
+    }
+
+    fun isOobeCompleted(context: Context): Boolean {
+        return prefs(context).getBoolean(KEY_OOBE_COMPLETED, false)
+    }
+
+    fun setOobeCompleted(context: Context, completed: Boolean) {
+        prefs(context).edit {
+            putBoolean(KEY_OOBE_COMPLETED, completed)
         }
     }
 
