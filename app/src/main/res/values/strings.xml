@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">Locker</string>
+    <string name="focus_mode_label">FOCUS MODE</string>
 </resources>

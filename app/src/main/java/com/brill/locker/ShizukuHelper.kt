@@ -127,11 +127,6 @@ object ShizukuHelper {
         return runShellCommand(cmd)
     }
 
-    fun allowNotificationListener(componentName: String): ShellResult {
-        val cmd = "cmd notification allow_listener $componentName"
-        return runShellCommand(cmd)
-    }
-
     // --- Core command execution ---
 
     private fun newProcessCompat(cmd: Array<String>): java.lang.Process? {

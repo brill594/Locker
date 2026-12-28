@@ -1,15 +1,7 @@
 package com.brill.locker
 
-import android.Manifest
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
-import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.widget.Toast
@@ -18,60 +10,39 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.snapping.SnapPosition
-import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.LocalTextStyle
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ProcessLifecycleOwner
@@ -81,9 +52,16 @@ import com.brill.locker.ui.theme.LockerMainPink
 import com.brill.locker.ui.theme.LockerTextPrimary
 import com.brill.locker.ui.theme.LockerTextSecondary
 import com.brill.locker.ui.theme.LockerTheme
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.launch
-import kotlin.math.abs
+import kotlinx.collections.immutable.toImmutableList
+import ui.feice.mochi.basic.MochiButton
+import ui.feice.mochi.basic.MochiButtonDefaults
+import ui.feice.mochi.basic.MochiButtonStyle
+import ui.feice.mochi.basic.MochiSurface
+import ui.feice.mochi.basic.Text
+import ui.feice.mochi.effect.content.MochiCounterText
+import ui.feice.mochi.picker.MochiWheelPicker
+import ui.feice.mochi.picker.MochiWheelPickerDefaults
+import ui.feice.mochi.theme.MochiTheme
 
 // 定义主题颜色
 val ColorBackground = LockerBackground       // 极淡的樱花粉背景
@@ -91,6 +69,23 @@ val ColorMainPink = LockerMainPink           // 主题桃粉色 (标题、按钮
 val ColorLightPink = LockerLightPink         // 浅粉色 (次要按钮)
 val ColorTextPrimary = LockerTextPrimary     // 深咖色 (正文文本，比纯黑柔和)
 val ColorTextSecondary = LockerTextSecondary // 灰粉色 (次要文本)
+
+internal val MINUTE_RANGE: IntRange = 1..120
+internal const val DEFAULT_MINUTES: Int = 10
+private val MINUTE_ITEMS = MINUTE_RANGE.map(Int::toString).toImmutableList()
+
+internal fun minutesToWheelIndex(minutes: Int, range: IntRange = MINUTE_RANGE): Int =
+    minutes.coerceIn(range) - range.first
+
+internal fun wheelIndexToMinutes(index: Int, range: IntRange = MINUTE_RANGE): Int =
+    (range.first + index).coerceIn(range)
+
+internal fun formatCountdown(seconds: Long): String {
+    val safeSeconds = seconds.coerceAtLeast(0L)
+    val mm = (safeSeconds / 60).toString().padStart(2, '0')
+    val ss = (safeSeconds % 60).toString().padStart(2, '0')
+    return "$mm : $ss"
+}
 
 class MainActivity : ComponentActivity() {
     private val viewModel: LockViewModel by viewModels()
@@ -104,16 +99,6 @@ class MainActivity : ComponentActivity() {
     private val processLifecycleObserver = LifecycleEventObserver { _, event ->
         if (event == Lifecycle.Event.ON_STOP && viewModel.isLocked) {
             viewModel.bringAppToFront()
-        }
-    }
-
-    private val notificationPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) {
-            postTestNotification()
-        } else {
-            Toast.makeText(this, "未授予通知权限，无法发送测试通知", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -137,59 +122,15 @@ class MainActivity : ComponentActivity() {
         setContent {
             LockerTheme {
                 // Edge-to-edge 粉白背景
-                Surface(modifier = Modifier.fillMaxSize(), color = ColorBackground) {
+                MochiSurface(
+                    modifier = Modifier.fillMaxSize(),
+                    shape = RectangleShape,
+                    color = ColorBackground,
+                    contentColor = ColorTextPrimary,
+                ) {
                     AppContent(viewModel)
                 }
             }
-        }
-    }
-
-    internal fun sendTestNotification() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) {
-                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                return
-            }
-        }
-        postTestNotification()
-    }
-
-    private fun postTestNotification() {
-        val channelId = "test_channel"
-        val nm = getSystemService(NotificationManager::class.java)
-        if (!nm.areNotificationsEnabled()) {
-            Toast.makeText(this, "系统已关闭本应用通知权限", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        if (nm.getNotificationChannel(channelId) == null) {
-            val channel = NotificationChannel(
-                channelId,
-                "测试噪音通道",
-                NotificationManager.IMPORTANCE_HIGH
-            ).apply {
-                description = "Debug测试"
-                enableVibration(true)
-                enableLights(true)
-            }
-            nm.createNotificationChannel(channel)
-        }
-
-        val notification = Notification.Builder(this, channelId)
-            .setSmallIcon(android.R.drawable.ic_dialog_alert)
-            .setContentTitle("Debug测试")
-            .setContentText("这是一条测试通知")
-            .setAutoCancel(true)
-            .build()
-
-        try {
-            nm.notify(999, notification)
-        } catch (e: Exception) {
-            Toast.makeText(this, "发送测试通知失败: ${e.message}", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -203,93 +144,41 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun AppContent(viewModel: LockViewModel) {
     val isLocked = viewModel.isLocked
-    val timeLeftSeconds = viewModel.timeLeftSeconds
-    val isAccessibilityReady = viewModel.isAccessibilityReady
-    val isShizukuAvailable = viewModel.isShizukuAvailable
-    val isShizukuPermissionGranted = viewModel.isShizukuPermissionGranted
-
-    if (viewModel.showDebugDialog) {
-        DebugDialog(
-            text = viewModel.debugOutput,
-            onDismiss = { viewModel.dismissDialog() }
-        )
-    }
 
     if (!isLocked) {
         SetupScreen(
             onStart = { minutes -> viewModel.startLock(minutes) },
-            isAccessibilityReady = isAccessibilityReady,
-            isShizukuAvailable = isShizukuAvailable,
-            isShizukuPermissionGranted = isShizukuPermissionGranted,
-            onRequestShizukuPermission = { viewModel.requestShizukuPermission() }
+            isAccessibilityReady = viewModel.isAccessibilityReady,
+            isDndPermissionGranted = viewModel.isDndPermissionGranted,
+            isShizukuAvailable = viewModel.isShizukuAvailable,
+            isShizukuPermissionGranted = viewModel.isShizukuPermissionGranted,
+            isShizukuStrictEnabled = viewModel.isShizukuStrictEnabled,
+            effectiveMode = viewModel.effectiveMode,
+            onRequestShizukuPermission = { viewModel.requestShizukuPermission() },
+            onToggleShizukuStrict = { enabled -> viewModel.setShizukuStrictEnabled(enabled) },
         )
     } else {
         LockScreen(
-            seconds = timeLeftSeconds,
+            seconds = viewModel.timeLeftSeconds,
+            activeLockMode = viewModel.activeLockMode,
             isLocked = isLocked,
-            onEmergency = { viewModel.unlock() }
         )
     }
-}
-
-@Composable
-fun DebugDialog(text: String, onDismiss: () -> Unit) {
-    val context = LocalContext.current
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = Color.White,
-        titleContentColor = ColorTextPrimary,
-        title = { Text("执行错误") },
-        text = {
-            SelectionContainer {
-                Column(
-                    modifier = Modifier
-                        .heightIn(max = 320.dp)
-                        .verticalScroll(rememberScrollState())
-                ) {
-                    Text(
-                        text = text,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = ColorMainPink
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    try {
-                        val clipboard =
-                            context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        val clip = ClipData.newPlainText("Error Log", text)
-                        clipboard.setPrimaryClip(clip)
-                        Toast.makeText(context, "已复制", Toast.LENGTH_SHORT).show()
-                    } catch (_: Exception) {
-                        Toast.makeText(context, "复制失败", Toast.LENGTH_SHORT).show()
-                    }
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = ColorMainPink)
-            ) { Text("复制日志", color = Color.White) }
-        },
-        dismissButton = {
-            Button(
-                onClick = onDismiss,
-                colors = ButtonDefaults.buttonColors(containerColor = ColorLightPink)
-            ) { Text("关闭", color = Color.White) }
-        }
-    )
 }
 
 @Composable
 fun SetupScreen(
     onStart: (Int) -> Unit,
     isAccessibilityReady: Boolean,
+    isDndPermissionGranted: Boolean,
     isShizukuAvailable: Boolean,
     isShizukuPermissionGranted: Boolean,
-    onRequestShizukuPermission: () -> Unit
+    isShizukuStrictEnabled: Boolean,
+    effectiveMode: LockMode,
+    onRequestShizukuPermission: () -> Unit,
+    onToggleShizukuStrict: (Boolean) -> Unit,
 ) {
-    var selectedMinutes by rememberSaveable { mutableIntStateOf(10) }
+    var selectedMinutes by rememberSaveable { mutableIntStateOf(DEFAULT_MINUTES) }
     val context = LocalContext.current
 
     BoxWithConstraints(
@@ -310,32 +199,25 @@ fun SetupScreen(
                     .heightIn(min = minViewportHeight)
                     .padding(horizontal = 24.dp, vertical = 16.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(
                         text = "LOCKER",
                         color = ColorMainPink,
-                        fontSize = 32.sp,
-                        fontWeight = FontWeight.Bold,
-                        textAlign = TextAlign.Center,
-                        lineHeight = 36.sp
+                        style = MochiTheme.textStyles.largeTitle.copy(
+                            fontSize = 32.sp,
+                            fontWeight = FontWeight.Bold,
+                            textAlign = TextAlign.Center,
+                            lineHeight = 36.sp,
+                        ),
                     )
                     Spacer(modifier = Modifier.height(16.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        WheelPicker(
-                            range = 1..120,
-                            initialValue = selectedMinutes,
-                            onValueChange = { selectedMinutes = it }
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text(
-                            text = "MIN",
-                            color = ColorMainPink,
-                            fontSize = 20.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
+                    MinutesWheelPicker(
+                        selectedMinutes = selectedMinutes,
+                        onMinutesChange = { selectedMinutes = it },
+                        compact = true,
+                    )
                 }
 
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -343,16 +225,20 @@ fun SetupScreen(
                         selectedMinutes = selectedMinutes,
                         onStart = onStart,
                         isAccessibilityReady = isAccessibilityReady,
+                        isDndPermissionGranted = isDndPermissionGranted,
                         isShizukuAvailable = isShizukuAvailable,
                         isShizukuPermissionGranted = isShizukuPermissionGranted,
+                        isShizukuStrictEnabled = isShizukuStrictEnabled,
+                        effectiveMode = effectiveMode,
                         onRequestShizukuPermission = onRequestShizukuPermission,
+                        onToggleShizukuStrict = onToggleShizukuStrict,
                         context = context,
-                        compact = true
+                        compact = true,
                     )
                 }
             }
         } else {
-            val sectionSpacing = if (isCompactHeight) 24.dp else 60.dp
+            val sectionSpacing = if (isCompactHeight) 24.dp else 48.dp
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -360,33 +246,26 @@ fun SetupScreen(
                     .heightIn(min = minViewportHeight)
                     .padding(horizontal = 24.dp, vertical = 16.dp),
                 verticalArrangement = Arrangement.Center,
-                horizontalAlignment = Alignment.CenterHorizontally
+                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Text(
                     text = "LOCKER",
                     color = ColorMainPink,
-                    fontSize = if (isCompactHeight) 32.sp else 40.sp,
-                    fontWeight = FontWeight.Bold,
-                    textAlign = TextAlign.Center,
-                    lineHeight = if (isCompactHeight) 36.sp else 45.sp
+                    style = MochiTheme.textStyles.largeTitle.copy(
+                        fontSize = if (isCompactHeight) 32.sp else 40.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center,
+                        lineHeight = if (isCompactHeight) 36.sp else 45.sp,
+                    ),
                 )
 
                 Spacer(modifier = Modifier.height(sectionSpacing))
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    WheelPicker(
-                        range = 1..120,
-                        initialValue = selectedMinutes,
-                        onValueChange = { selectedMinutes = it }
-                    )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Text(
-                        text = "MIN",
-                        color = ColorMainPink,
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
+                MinutesWheelPicker(
+                    selectedMinutes = selectedMinutes,
+                    onMinutesChange = { selectedMinutes = it },
+                    compact = isCompactHeight,
+                )
 
                 Spacer(modifier = Modifier.height(sectionSpacing))
 
@@ -394,14 +273,70 @@ fun SetupScreen(
                     selectedMinutes = selectedMinutes,
                     onStart = onStart,
                     isAccessibilityReady = isAccessibilityReady,
+                    isDndPermissionGranted = isDndPermissionGranted,
                     isShizukuAvailable = isShizukuAvailable,
                     isShizukuPermissionGranted = isShizukuPermissionGranted,
+                    isShizukuStrictEnabled = isShizukuStrictEnabled,
+                    effectiveMode = effectiveMode,
                     onRequestShizukuPermission = onRequestShizukuPermission,
+                    onToggleShizukuStrict = onToggleShizukuStrict,
                     context = context,
-                    compact = isCompactHeight
+                    compact = isCompactHeight,
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun MinutesWheelPicker(
+    selectedMinutes: Int,
+    onMinutesChange: (Int) -> Unit,
+    compact: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val selectedIndex = minutesToWheelIndex(selectedMinutes)
+    val pickerColors = MochiWheelPickerDefaults.colors(
+        content = ColorTextPrimary,
+        disabledContent = ColorTextSecondary.copy(alpha = 0.4f),
+        selection = ColorMainPink.copy(alpha = 0.18f),
+    )
+    val pickerTextStyle = remember {
+        TextStyle(
+            fontSize = 24.sp,
+            lineHeight = 30.sp,
+            fontWeight = FontWeight.Bold,
+            fontFeatureSettings = "tnum",
+        )
+    }
+
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        MochiWheelPicker(
+            items = MINUTE_ITEMS,
+            selectedIndex = selectedIndex,
+            onSelectedIndexChange = { index ->
+                onMinutesChange(wheelIndexToMinutes(index))
+            },
+            modifier = Modifier.width(112.dp),
+            cyclic = false,
+            visibleCount = if (compact) 3 else MochiWheelPickerDefaults.VisibleCount,
+            itemHeight = 40.dp,
+            alignment = Alignment.CenterHorizontally,
+            colors = pickerColors,
+            textStyle = pickerTextStyle,
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        Text(
+            text = "MIN",
+            color = ColorMainPink,
+            style = MochiTheme.textStyles.titleLarge.copy(
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold,
+            ),
+        )
     }
 }
 
@@ -410,66 +345,166 @@ private fun SetupActionSection(
     selectedMinutes: Int,
     onStart: (Int) -> Unit,
     isAccessibilityReady: Boolean,
+    isDndPermissionGranted: Boolean,
     isShizukuAvailable: Boolean,
     isShizukuPermissionGranted: Boolean,
+    isShizukuStrictEnabled: Boolean,
+    effectiveMode: LockMode,
     onRequestShizukuPermission: () -> Unit,
+    onToggleShizukuStrict: (Boolean) -> Unit,
     context: Context,
-    compact: Boolean
+    compact: Boolean,
 ) {
-    Button(
-        colors = ButtonDefaults.buttonColors(containerColor = ColorMainPink),
+    val primaryButtonColors = MochiButtonDefaults.colors(MochiButtonStyle.Filled).copy(
+        container = ColorMainPink,
+        content = Color.White,
+    )
+    val attentionTonalColors = MochiButtonDefaults.colors(MochiButtonStyle.Tonal).copy(
+        container = ColorLightPink,
+        content = Color.White,
+    )
+    val subtleTonalColors = MochiButtonDefaults.colors(MochiButtonStyle.Tonal).copy(
+        container = ColorMainPink.copy(alpha = 0.14f),
+        content = ColorTextPrimary,
+    )
+    val subtleToggleColors = MochiButtonDefaults.colors(MochiButtonStyle.Text).copy(
+        content = if (isShizukuStrictEnabled) ColorMainPink else ColorTextSecondary,
+    )
+
+    MochiButton(
         onClick = { onStart(selectedMinutes) },
-        modifier = Modifier
-            .height(50.dp)
-            .width(150.dp)
+        style = MochiButtonStyle.Filled,
+        colors = primaryButtonColors,
+        minHeight = 52.dp,
+        behavior = MochiButtonDefaults.heroBehavior(),
+        modifier = Modifier.widthIn(min = 160.dp),
     ) {
-        Text("START", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color.White)
+        Text(
+            text = "START",
+            style = MochiTheme.textStyles.titleMedium.copy(
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.sp,
+            ),
+        )
     }
 
     Spacer(modifier = Modifier.height(if (compact) 12.dp else 20.dp))
 
-    if (!isShizukuAvailable) {
-        Text("Shizuku 未连接", color = ColorTextSecondary, fontSize = 12.sp)
-    } else if (!isShizukuPermissionGranted) {
-        Button(
-            onClick = onRequestShizukuPermission,
-            colors = ButtonDefaults.buttonColors(containerColor = ColorLightPink)
-        ) {
-            Text("授权 Shizuku", fontSize = 12.sp, color = Color.White)
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 10.dp),
+    ) {
+        if (!isAccessibilityReady) {
+            MochiButton(
+                onClick = {
+                    try {
+                        context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    } catch (_: Exception) {
+                        Toast.makeText(context, "无法打开无障碍设置", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                style = MochiButtonStyle.Tonal,
+                colors = attentionTonalColors,
+                minHeight = 40.dp,
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
+            ) {
+                Text(
+                    text = "开启无障碍服务",
+                    style = MochiTheme.textStyles.labelMedium.copy(
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                )
+            }
+            Text(
+                text = "只需开启无障碍即可专注（重启后自动生效）",
+                color = ColorTextSecondary,
+                style = MochiTheme.textStyles.bodySmall.copy(
+                    fontSize = 12.sp,
+                    textAlign = TextAlign.Center,
+                ),
+            )
+        } else {
+            val statusText = when (effectiveMode) {
+                LockMode.SHIZUKU_STRICT -> "Shizuku 强力模式 · 已就绪"
+                LockMode.ACCESSIBILITY -> "纯无障碍模式 · 已就绪"
+            }
+            Text(
+                text = statusText,
+                color = ColorMainPink,
+                style = MochiTheme.textStyles.bodySmall.copy(
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    textAlign = TextAlign.Center,
+                ),
+            )
         }
-    }
 
-    if (!isAccessibilityReady) {
-        Button(
-            onClick = {
-                try {
-                    val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                    context.startActivity(intent)
-                } catch (_: Exception) {
-                    Toast.makeText(context, "无法打开无障碍设置", Toast.LENGTH_SHORT).show()
+        if (!isDndPermissionGranted) {
+            MochiButton(
+                onClick = {
+                    try {
+                        context.startActivity(
+                            Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)
+                        )
+                    } catch (_: Exception) {
+                        Toast.makeText(context, "无法打开勿扰权限设置", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                style = MochiButtonStyle.Tonal,
+                colors = subtleTonalColors,
+                minHeight = 38.dp,
+                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 7.dp),
+            ) {
+                Text(
+                    text = "开启勿扰静音（可选）",
+                    style = MochiTheme.textStyles.labelMedium.copy(
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                    ),
+                )
+            }
+        }
+
+        if (isShizukuAvailable) {
+            if (!isShizukuPermissionGranted) {
+                MochiButton(
+                    onClick = onRequestShizukuPermission,
+                    style = MochiButtonStyle.Tonal,
+                    colors = subtleTonalColors,
+                    minHeight = 38.dp,
+                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 7.dp),
+                ) {
+                    Text(
+                        text = "授权 Shizuku（强力模式）",
+                        style = MochiTheme.textStyles.labelMedium.copy(
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                    )
                 }
-            },
-            colors = ButtonDefaults.buttonColors(containerColor = ColorLightPink),
-            modifier = Modifier.padding(top = 10.dp)
-        ) {
-            Text("开启无障碍服务", fontSize = 12.sp, color = Color.White)
-        }
-    } else {
-        Text(
-            "已就绪",
-            color = ColorMainPink,
-            fontSize = 12.sp,
-            modifier = Modifier.padding(top = 10.dp)
-        )
-    }
-
-    if (BuildConfig.DEBUG) {
-        Spacer(modifier = Modifier.height(if (compact) 12.dp else 20.dp))
-        Button(
-            onClick = { (context as? MainActivity)?.sendTestNotification() },
-            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF81D4FA))
-        ) {
-            Text("[DEBUG] 测试通知", color = Color.White)
+            } else {
+                MochiButton(
+                    onClick = { onToggleShizukuStrict(!isShizukuStrictEnabled) },
+                    style = MochiButtonStyle.Text,
+                    colors = subtleToggleColors,
+                    minHeight = 34.dp,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = if (isShizukuStrictEnabled) {
+                            "Shizuku 强力模式：开"
+                        } else {
+                            "Shizuku 强力模式：关"
+                        },
+                        style = MochiTheme.textStyles.labelMedium.copy(
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                    )
+                }
+            }
         }
     }
 }
@@ -477,14 +512,12 @@ private fun SetupActionSection(
 @Composable
 fun LockScreen(
     seconds: Long,
+    activeLockMode: LockMode,
     isLocked: Boolean = true,
-    onEmergency: () -> Unit
 ) {
     BackHandler(enabled = isLocked) {}
 
     val safeSeconds = seconds.coerceAtLeast(0L)
-    val mm = (safeSeconds / 60).toString().padStart(2, '0')
-    val ss = (safeSeconds % 60).toString().padStart(2, '0')
 
     BoxWithConstraints(
         modifier = Modifier
@@ -498,7 +531,6 @@ fun LockScreen(
             maxWidth < 400.dp || maxHeight < 420.dp -> 64.sp
             else -> 80.sp
         }
-        val debugSpacing = if (maxHeight < 420.dp) 24.dp else 50.dp
 
         Column(
             modifier = Modifier
@@ -507,152 +539,39 @@ fun LockScreen(
                 .heightIn(min = minViewportHeight)
                 .padding(horizontal = 24.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.Center,
-            horizontalAlignment = Alignment.CenterHorizontally
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Text(
-                text = "$mm : $ss",
+            MochiCounterText(
+                value = safeSeconds,
                 color = ColorMainPink,
-                fontSize = timerFontSize,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                softWrap = false,
-                style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum")
+                style = MochiTheme.textStyles.displayLarge.copy(
+                    fontSize = timerFontSize,
+                    lineHeight = timerFontSize * 1.15f,
+                    fontWeight = FontWeight.Bold,
+                    fontFeatureSettings = "tnum",
+                ),
+                format = ::formatCountdown,
             )
             Text(
                 text = "FOCUS MODE",
                 color = ColorTextSecondary,
-                fontSize = 16.sp,
-                letterSpacing = 4.sp
+                style = MochiTheme.textStyles.bodyLarge.copy(
+                    fontSize = 16.sp,
+                    letterSpacing = 4.sp,
+                ),
             )
-
-            if (BuildConfig.DEBUG) {
-                Spacer(modifier = Modifier.height(debugSpacing))
-                Button(
-                    onClick = onEmergency,
-                    colors = ButtonDefaults.buttonColors(containerColor = Color.Transparent)
-                ) {
-                    Text("[DEBUG] Emergency Unlock", color = ColorLightPink, fontSize = 12.sp)
-                }
-
-                val context = LocalContext.current
-                Button(
-                    onClick = { (context as? MainActivity)?.sendTestNotification() },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF81D4FA))
-                ) {
-                    Text("[DEBUG] 测试通知", color = Color.White)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-fun WheelPicker(
-    range: IntRange,
-    initialValue: Int,
-    onValueChange: (Int) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    if (range.isEmpty()) return
-
-    val itemHeight = 40.dp
-    val height = itemHeight * 3 // 120.dp: 3 rows fit cleanly with 40.dp top/bottom contentPadding
-    val verticalPadding = (height - itemHeight) / 2
-    val itemCount = range.last - range.first + 1
-    val coercedInitial = initialValue.coerceIn(range)
-    val initialIndex = coercedInitial - range.first
-
-    val listState = rememberLazyListState(
-        initialFirstVisibleItemIndex = initialIndex,
-        initialFirstVisibleItemScrollOffset = 0
-    )
-    val snapBehavior = rememberSnapFlingBehavior(
-        lazyListState = listState,
-        snapPosition = SnapPosition.Center
-    )
-    val coroutineScope = rememberCoroutineScope()
-    val latestInitialIndex by rememberUpdatedState(initialIndex)
-    val currentOnValueChange by rememberUpdatedState(onValueChange)
-
-    val centeredIndex by remember(listState) {
-        derivedStateOf {
-            val layoutInfo = listState.layoutInfo
-            val visibleItems = layoutInfo.visibleItemsInfo
-            if (visibleItems.isEmpty()) {
-                latestInitialIndex
-            } else {
-                val viewportCenter =
-                    (layoutInfo.viewportStartOffset + layoutInfo.viewportEndOffset) / 2
-                visibleItems.minByOrNull { item ->
-                    abs((item.offset + item.size / 2) - viewportCenter)
-                }?.index ?: latestInitialIndex
-            }
-        }
-    }
-
-    LaunchedEffect(listState, range) {
-        snapshotFlow { centeredIndex }
-            .distinctUntilChanged()
-            .collect { index ->
-                val value = (range.first + index).coerceIn(range)
-                currentOnValueChange(value)
-            }
-    }
-
-    Box(
-        modifier = modifier
-            .height(height)
-            .width(80.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        // 滚轮中间的选中条：半透明粉色圆角胶囊
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(itemHeight)
-                .background(
-                    color = ColorMainPink.copy(alpha = 0.2f),
-                    shape = RoundedCornerShape(12.dp)
-                )
-        )
-        LazyColumn(
-            state = listState,
-            flingBehavior = snapBehavior,
-            contentPadding = PaddingValues(vertical = verticalPadding),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier.fillMaxSize()
-        ) {
-            items(
-                count = itemCount,
-                key = { index -> range.first + index }
-            ) { index ->
-                val value = range.first + index
-                val isSelected = index == centeredIndex
-                Box(
-                    modifier = Modifier
-                        .height(itemHeight)
-                        .fillMaxWidth()
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null
-                        ) {
-                            if (index != centeredIndex) {
-                                coroutineScope.launch {
-                                    listState.animateScrollToItem(index)
-                                }
-                            }
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = value.toString(),
-                        color = ColorTextPrimary.copy(alpha = if (isSelected) 1f else 0.42f),
-                        fontSize = if (isSelected) 24.sp else 20.sp,
-                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                        textAlign = TextAlign.Center
-                    )
-                }
-            }
+            Text(
+                text = when (activeLockMode) {
+                    LockMode.SHIZUKU_STRICT -> "Shizuku 强力模式"
+                    LockMode.ACCESSIBILITY -> "纯无障碍模式"
+                },
+                color = ColorTextSecondary.copy(alpha = 0.7f),
+                style = MochiTheme.textStyles.bodySmall.copy(
+                    fontSize = 12.sp,
+                    textAlign = TextAlign.Center,
+                ),
+                modifier = Modifier.padding(top = 8.dp),
+            )
         }
     }
 }

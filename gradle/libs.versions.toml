@@ -8,6 +8,8 @@ espressoCore = "3.7.0"
 lifecycle = "2.11.1"
 activityCompose = "1.13.0"
 composeBom = "2026.12.00"
+mochiCompose = "0.8.5"
+kotlinxCollectionsImmutable = "0.5.2"
 shizuku = "13.1.5"
 
 [libraries]
@@ -27,7 +29,8 @@ androidx-compose-ui-tooling = { group = "androidx.compose.ui", name = "ui-toolin
 androidx-compose-ui-tooling-preview = { group = "androidx.compose.ui", name = "ui-tooling-preview" }
 androidx-compose-ui-test-manifest = { group = "androidx.compose.ui", name = "ui-test-manifest" }
 androidx-compose-ui-test-junit4 = { group = "androidx.compose.ui", name = "ui-test-junit4" }
-androidx-compose-material3 = { group = "androidx.compose.material3", name = "material3" }
+mochi-compose = { group = "io.github.feice11", name = "mochi-compose", version.ref = "mochiCompose" }
+kotlinx-collections-immutable = { group = "org.jetbrains.kotlinx", name = "kotlinx-collections-immutable", version.ref = "kotlinxCollectionsImmutable" }
 shizuku-api = { group = "dev.rikka.shizuku", name = "api", version.ref = "shizuku" }
 shizuku-provider = { group = "dev.rikka.shizuku", name = "provider", version.ref = "shizuku" }
 

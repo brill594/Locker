@@ -1,20 +1,15 @@
 package com.brill.locker
 
 import android.app.Application
-import android.app.NotificationManager
-import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.media.AudioManager
 import android.os.Build
-import android.provider.Settings
 import android.util.Log
 import android.widget.Toast
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
@@ -26,13 +21,16 @@ import rikka.shizuku.Shizuku
 
 class LockViewModel(application: Application) : AndroidViewModel(application) {
 
-    var isLocked by mutableStateOf(false)
+    var isLocked by mutableStateOf(LockStateManager.isLockedFlow.value)
         private set
 
-    var timeLeftSeconds by mutableLongStateOf(0L)
+    var timeLeftSeconds by mutableLongStateOf(LockStateManager.timeLeftSecondsFlow.value)
         private set
 
-    var isAccessibilityReady by mutableStateOf(false)
+    var isAccessibilityReady by mutableStateOf(AccessibilityBlocker.isServiceConnected)
+        private set
+
+    var isDndPermissionGranted by mutableStateOf(false)
         private set
 
     var isShizukuAvailable by mutableStateOf(false)
@@ -41,17 +39,26 @@ class LockViewModel(application: Application) : AndroidViewModel(application) {
     var isShizukuPermissionGranted by mutableStateOf(false)
         private set
 
-    var showDebugDialog by mutableStateOf(false)
-        private set
+    private var _isShizukuStrictEnabled by mutableStateOf(true)
+    val isShizukuStrictEnabled: Boolean
+        get() = _isShizukuStrictEnabled
 
-    var debugOutput by mutableStateOf("")
-        private set
+    private var runningLockMode by mutableStateOf(LockStateManager.activeLockModeFlow.value)
 
-    private var timerJob: Job? = null
+    val effectiveMode: LockMode
+        get() = LockStateManager.resolveEffectiveMode(
+            shizukuStrictEnabled = isShizukuStrictEnabled,
+            shizukuAvailable = isShizukuAvailable,
+            shizukuGranted = isShizukuPermissionGranted
+        )
+
+    val activeLockMode: LockMode
+        get() = if (isLocked) runningLockMode else effectiveMode
+
+    private var fallbackTimerJob: Job? = null
     private var dndJob: Job? = null
     private var bringToFrontJob: Job? = null
     private var isStartingLock = false
-    private var isUnlocking = false
 
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
         viewModelScope.launch {
@@ -66,67 +73,28 @@ class LockViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private val shizukuPermissionListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
-        if (requestCode == SHIZUKU_PERMISSION_REQUEST_CODE) {
-            viewModelScope.launch {
-                val available = ShizukuHelper.isShizukuAvailable()
-                isShizukuAvailable = available
-                isShizukuPermissionGranted = available && grantResult == PackageManager.PERMISSION_GRANTED
+    private val shizukuPermissionListener =
+        Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+            if (requestCode == SHIZUKU_PERMISSION_REQUEST_CODE) {
+                viewModelScope.launch {
+                    val available = ShizukuHelper.isShizukuAvailable()
+                    isShizukuAvailable = available
+                    isShizukuPermissionGranted =
+                        available && grantResult == PackageManager.PERMISSION_GRANTED
+                }
             }
         }
-    }
-
-    private enum class RestoreOutcome {
-        ROLE_SUCCESS,
-        PKG_SUCCESS,
-        FAILED
-    }
 
     companion object {
         private const val TAG = "LockViewModel"
         private const val SHIZUKU_PERMISSION_REQUEST_CODE = 0
-        internal const val PREF_NAME = "locker_prefs"
-        private const val KEY_PKG = "original_pkg"
-        private const val KEY_CLS = "original_cls"
-        internal const val KEY_UNLOCK_TIMESTAMP = "unlock_timestamp"
-        private const val KEY_VOL_PREFIX = "vol_stream_"
-
-        @Volatile
-        var isGlobalLocked: Boolean = false
-
-        fun isLockTimestampActive(
-            unlockTimestamp: Long,
-            nowMillis: Long = System.currentTimeMillis()
-        ): Boolean {
-            return unlockTimestamp > nowMillis
-        }
-
-        fun calculateRemainingSeconds(
-            unlockTimestamp: Long,
-            nowMillis: Long = System.currentTimeMillis()
-        ): Long {
-            val remainingMillis = unlockTimestamp - nowMillis
-            if (remainingMillis <= 0L) return 0L
-            return (remainingMillis + 999L) / 1000L
-        }
-
-        fun isLockActive(
-            context: Context,
-            fallbackFlag: Boolean = isGlobalLocked
-        ): Boolean {
-            val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            val unlockTimestamp = prefs.getLong(KEY_UNLOCK_TIMESTAMP, 0L)
-            if (unlockTimestamp > 0L) {
-                return isLockTimestampActive(unlockTimestamp)
-            }
-            return fallbackFlag
-        }
     }
 
     init {
+        _isShizukuStrictEnabled = LockStateManager.isShizukuStrictEnabled(application)
         registerShizukuListeners()
         refreshStatus()
-        observeAccessibilityStatus()
+        observeSharedState()
         checkLockState()
     }
 
@@ -162,16 +130,39 @@ class LockViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun observeAccessibilityStatus() {
+    private fun observeSharedState() {
         viewModelScope.launch {
             AccessibilityBlocker.isConnectedFlow.collect { connected ->
                 isAccessibilityReady = connected
             }
         }
+        viewModelScope.launch {
+            LockStateManager.isLockedFlow.collect { locked ->
+                isLocked = locked
+                if (!locked) {
+                    fallbackTimerJob?.cancel()
+                    fallbackTimerJob = null
+                    dndJob?.cancel()
+                    dndJob = null
+                }
+            }
+        }
+        viewModelScope.launch {
+            LockStateManager.timeLeftSecondsFlow.collect { remaining ->
+                timeLeftSeconds = remaining
+            }
+        }
+        viewModelScope.launch {
+            LockStateManager.activeLockModeFlow.collect { mode ->
+                runningLockMode = mode
+            }
+        }
     }
 
     fun refreshStatus() {
+        val context = getApplication<Application>()
         isAccessibilityReady = AccessibilityBlocker.isServiceConnected
+        isDndPermissionGranted = LockStateManager.isDndPermissionGranted(context)
         val available = ShizukuHelper.isShizukuAvailable()
         isShizukuAvailable = available
         isShizukuPermissionGranted = if (available) {
@@ -181,223 +172,208 @@ class LockViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setShizukuStrictEnabled(enabled: Boolean) {
+        _isShizukuStrictEnabled = enabled
+        LockStateManager.setShizukuStrictEnabled(getApplication(), enabled)
+    }
+
     fun requestShizukuPermission() {
         ShizukuHelper.requestPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
     }
 
     private fun checkLockState() {
         val context = getApplication<Application>()
-        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-        val unlockTimestamp = prefs.getLong(KEY_UNLOCK_TIMESTAMP, 0L)
-        val currentTimestamp = System.currentTimeMillis()
+        val unlockTimestamp = LockStateManager.getUnlockTimestamp(context)
+        val now = System.currentTimeMillis()
 
-        if (isLockTimestampActive(unlockTimestamp, currentTimestamp)) {
-            isLocked = true
-            timeLeftSeconds = calculateRemainingSeconds(unlockTimestamp, currentTimestamp)
-
-            AccessibilityBlocker.isBlocking = true
-            isGlobalLocked = true
-            muteAll()
-            enableDnd()
-
-            startTimer(unlockTimestamp)
+        if (LockStateManager.isLockTimestampActive(unlockTimestamp, now)) {
+            LockStateManager.restoreLockedSession(context, unlockTimestamp, now)
+            LockStateManager.muteAndSaveVolumes(context)
+            LockStateManager.enableDnd(context)
+            AccessibilityBlocker.onLockStarted(unlockTimestamp)
+            startFallbackTimer(unlockTimestamp)
         } else if (unlockTimestamp > 0L) {
             unlock()
         }
     }
 
     fun startLock(minutes: Int) {
-        if (minutes <= 0 || isLocked || isStartingLock || isUnlocking) return
-        isStartingLock = true
+        if (minutes <= 0 || isLocked || isStartingLock) return
+        val context = getApplication<Application>()
 
+        if (!AccessibilityBlocker.isServiceConnected) {
+            refreshStatus()
+            Toast.makeText(context, "请先开启无障碍服务", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        isStartingLock = true
         viewModelScope.launch {
             try {
-                val context = getApplication<Application>()
-
-                val shizukuReady = withContext(Dispatchers.IO) {
-                    ShizukuHelper.isShizukuAvailable() &&
-                        ShizukuHelper.checkPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
+                val (shizukuAvailableNow, shizukuGrantedNow) = withContext(Dispatchers.IO) {
+                    val available = ShizukuHelper.isShizukuAvailable()
+                    val granted = available && ShizukuHelper.checkPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
+                    available to granted
                 }
-                if (!shizukuReady) {
-                    refreshStatus()
-                    Toast.makeText(context, "请先连接并授权 Shizuku", Toast.LENGTH_SHORT).show()
-                    return@launch
-                }
+                isShizukuAvailable = shizukuAvailableNow
+                isShizukuPermissionGranted = shizukuGrantedNow
 
-                if (!saveOriginalLauncherToPrefs()) {
-                    Toast.makeText(context, "无法识别原桌面，请先手动设置默认桌面", Toast.LENGTH_LONG).show()
-                    return@launch
-                }
+                val targetMode = LockStateManager.resolveEffectiveMode(
+                    shizukuStrictEnabled = isShizukuStrictEnabled,
+                    shizukuAvailable = shizukuAvailableNow,
+                    shizukuGranted = shizukuGrantedNow
+                )
 
-                val myPackage = context.packageName
-                val myActivity = "$myPackage.MainActivity"
+                var activeMode = LockMode.ACCESSIBILITY
+                var dndGrantedViaShizuku = false
 
-                val (lockSucceeded, errorLog) = withContext(Dispatchers.IO) {
-                    val setLauncherRes = ShizukuHelper.setDeviceLauncher(myPackage, myActivity)
-                    if (setLauncherRes.isSuccess()) {
-                        true to ""
-                    } else {
-                        val setRoleRes = ShizukuHelper.setHomeRole(myPackage)
-                        if (setRoleRes.isSuccess()) {
-                            true to ""
-                        } else {
-                            val details = buildString {
-                                appendLine("set-home-activity failed:")
-                                appendLine(setLauncherRes.toString())
-                                appendLine()
-                                appendLine("add-role-holder fallback failed:")
-                                append(setRoleRes.toString())
+                if (targetMode == LockMode.SHIZUKU_STRICT) {
+                    val myPackage = context.packageName
+                    val homeAliasComponent = "$myPackage.HomeAlias"
+
+                    // Auto-grant DND via Shizuku if not already granted
+                    if (!LockStateManager.isDndPermissionGranted(context)) {
+                        val grantRes = withContext(Dispatchers.IO) {
+                            ShizukuHelper.grantNotificationPermission(myPackage)
+                        }
+                        dndGrantedViaShizuku = grantRes.isSuccess()
+                    }
+
+                    val savedLauncher = saveOriginalLauncherToPrefs()
+                    if (savedLauncher) {
+                        val strictActivated = withContext(Dispatchers.IO) {
+                            val aliasEnabled = LockStateManager.setHomeAliasEnabled(context, true)
+                            if (!aliasEnabled) {
+                                false
+                            } else {
+                                val setLauncherRes =
+                                    ShizukuHelper.setDeviceLauncher(myPackage, homeAliasComponent)
+                                if (setLauncherRes.isSuccess()) {
+                                    true
+                                } else {
+                                    ShizukuHelper.setHomeRole(myPackage).isSuccess()
+                                }
                             }
-                            false to details
+                        }
+
+                        if (strictActivated) {
+                            activeMode = LockMode.SHIZUKU_STRICT
+                        } else {
+                            // Seamlessly fall back to Pure Accessibility Mode
+                            LockStateManager.setHomeAliasEnabled(context, false)
+                            activeMode = LockMode.ACCESSIBILITY
                         }
                     }
                 }
 
-                if (!lockSucceeded) {
-                    debugOutput = errorLog
-                    showDebugDialog = true
-                    return@launch
-                }
-
                 val unlockTimestamp = System.currentTimeMillis() + minutes * 60_000L
-                val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-                prefs.edit { putLong(KEY_UNLOCK_TIMESTAMP, unlockTimestamp) }
+                LockStateManager.beginLockSession(context, unlockTimestamp, activeMode)
+                LockStateManager.muteAndSaveVolumes(context)
 
-                isLocked = true
-                timeLeftSeconds = calculateRemainingSeconds(unlockTimestamp)
-                AccessibilityBlocker.isBlocking = true
-                isGlobalLocked = true
+                applyDndIfAvailable(dndGrantedViaShizuku)
 
-                muteAll()
-                enableNotificationListener()
-                enableDnd()
-                startTimer(unlockTimestamp)
-
-                Toast.makeText(context, "Locked!", Toast.LENGTH_SHORT).show()
+                AccessibilityBlocker.onLockStarted(unlockTimestamp)
+                startFallbackTimer(unlockTimestamp)
             } finally {
                 isStartingLock = false
             }
         }
     }
 
-    private fun startTimer(endTime: Long) {
-        timerJob?.cancel()
-        timerJob = viewModelScope.launch {
+    private fun applyDndIfAvailable(dndGrantedViaShizuku: Boolean) {
+        val context = getApplication<Application>()
+        dndJob?.cancel()
+        dndJob = null
+
+        if (LockStateManager.isDndPermissionGranted(context)) {
+            isDndPermissionGranted = true
+            LockStateManager.enableDnd(context)
+            return
+        }
+
+        if (!dndGrantedViaShizuku) {
+            return
+        }
+
+        dndJob = viewModelScope.launch {
+            var retries = 0
+            while (!LockStateManager.isDndPermissionGranted(context) && retries < 10) {
+                delay(200L)
+                retries++
+            }
+            val granted = LockStateManager.isDndPermissionGranted(context)
+            isDndPermissionGranted = granted
+            if (isLocked && granted) {
+                LockStateManager.enableDnd(context)
+            }
+        }
+    }
+
+    private fun startFallbackTimer(unlockTimestamp: Long) {
+        fallbackTimerJob?.cancel()
+        fallbackTimerJob = viewModelScope.launch {
             while (true) {
-                val remainingSeconds = calculateRemainingSeconds(endTime)
-                if (remainingSeconds <= 0L) {
-                    timeLeftSeconds = 0L
+                val remainingMillis = unlockTimestamp - System.currentTimeMillis()
+                if (remainingMillis <= 0L) {
+                    LockStateManager.updateRemainingSeconds(0L)
                     unlock()
                     break
                 }
-                timeLeftSeconds = remainingSeconds
-                delay(250L)
+                if (!AccessibilityBlocker.isServiceConnected) {
+                    LockStateManager.updateRemainingSeconds(
+                        LockStateManager.calculateRemainingSeconds(remainingMillis)
+                    )
+                }
+                delay(500L)
             }
         }
     }
 
     fun unlock() {
-        if (isUnlocking) return
-        isUnlocking = true
-
-        timerJob?.cancel()
-        timerJob = null
+        fallbackTimerJob?.cancel()
+        fallbackTimerJob = null
         dndJob?.cancel()
         dndJob = null
         bringToFrontJob?.cancel()
         bringToFrontJob = null
 
-        isLocked = false
-        timeLeftSeconds = 0L
-        AccessibilityBlocker.isBlocking = false
-        isGlobalLocked = false
+        LockStateManager.unlockAndCleanup(getApplication(), viewModelScope)
+    }
 
-        disableDnd()
-        unmuteAll()
+    fun bringAppToFront() {
+        if (!isLocked) return
 
         val context = getApplication<Application>()
-        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-        prefs.edit { remove(KEY_UNLOCK_TIMESTAMP) }
+        if (AccessibilityBlocker.shouldSuppressBringToFront(context)) return
 
-        val originalPkg = prefs.getString(KEY_PKG, null)
-        val originalCls = prefs.getString(KEY_CLS, null)
+        AccessibilityBlocker.requestBringMainActivityToFront()
 
-        viewModelScope.launch {
-            try {
-                if (originalPkg != null && originalCls != null) {
-                    val myPackage = context.packageName
-                    val outcome = withContext(Dispatchers.IO) {
-                        // 1. 清除 Locker 霸权
-                        ShizukuHelper.clearPreferredActivities(myPackage)
-                        ShizukuHelper.removeHomeRole(myPackage)
+        if (activeLockMode != LockMode.SHIZUKU_STRICT) return
+        if (bringToFrontJob?.isActive == true) return
 
-                        // 2. 尝试 A 计划 (Role)
-                        val resRole = ShizukuHelper.setHomeRole(originalPkg)
-                        if (resRole.isSuccess()) {
-                            ShizukuHelper.forceStartHome(originalPkg, originalCls)
-                            RestoreOutcome.ROLE_SUCCESS
-                        } else {
-                            // 3. A 计划失败，尝试 B 计划 (Set Home Activity)
-                            val resPkg = ShizukuHelper.setDeviceLauncher(originalPkg, originalCls)
-                            if (resPkg.isSuccess()) {
-                                ShizukuHelper.forceStartHome(originalPkg, originalCls)
-                                RestoreOutcome.PKG_SUCCESS
-                            } else {
-                                RestoreOutcome.FAILED
-                            }
-                        }
-                    }
+        val myPackage = context.packageName
+        val homeAliasComponent = "$myPackage.HomeAlias"
 
-                    when (outcome) {
-                        RestoreOutcome.ROLE_SUCCESS -> {
-                            Toast.makeText(context, "恢复成功 (Role)", Toast.LENGTH_SHORT).show()
-                        }
-                        RestoreOutcome.PKG_SUCCESS -> {
-                            Toast.makeText(context, "恢复成功 (Pkg)", Toast.LENGTH_SHORT).show()
-                        }
-                        RestoreOutcome.FAILED -> {
-                            Toast.makeText(context, "自动恢复失败，请手动选择桌面", Toast.LENGTH_LONG).show()
-                            openDefaultAppsSettings(context)
-                        }
-                    }
-                } else {
-                    Toast.makeText(context, "未找到原桌面记录", Toast.LENGTH_SHORT).show()
+        bringToFrontJob = viewModelScope.launch(Dispatchers.IO) {
+            if (!isLocked || AccessibilityBlocker.shouldSuppressBringToFront(context)) return@launch
+            if (ShizukuHelper.isShizukuAvailable() &&
+                ShizukuHelper.checkPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
+            ) {
+                val setRes = ShizukuHelper.setDeviceLauncher(myPackage, homeAliasComponent)
+                if (!setRes.isSuccess()) {
+                    ShizukuHelper.setHomeRole(myPackage)
                 }
-            } finally {
-                isUnlocking = false
+                if (isLocked && !AccessibilityBlocker.shouldSuppressBringToFront(context)) {
+                    ShizukuHelper.forceStartHome(myPackage, homeAliasComponent)
+                }
             }
         }
     }
-
-    private fun openDefaultAppsSettings(context: Context) {
-        try {
-            val intent = Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(intent)
-        } catch (e: Exception) {
-            try {
-                val fallbackIntent = Intent(Settings.ACTION_SETTINGS).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                context.startActivity(fallbackIntent)
-            } catch (fallbackEx: Exception) {
-                Log.e(TAG, "Failed to open settings", fallbackEx)
-            }
-        }
-    }
-
-    fun dismissDialog() {
-        showDebugDialog = false
-    }
-
-    // --- Helper methods ---
 
     private suspend fun saveOriginalLauncherToPrefs(): Boolean {
         val context = getApplication<Application>()
-        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
 
-        // 策略 1: 优先通过 Shizuku Shell 直接读取系统当前默认桌面
+        // Strategy 1: Read current default HOME activity directly via Shizuku shell
         val shellResult = withContext(Dispatchers.IO) {
             if (ShizukuHelper.isShizukuAvailable() &&
                 ShizukuHelper.checkPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
@@ -411,17 +387,14 @@ class LockViewModel(application: Application) : AndroidViewModel(application) {
         if (shellResult != null) {
             val (shellPkg, shellCls) = shellResult
             if (shellPkg != context.packageName) {
-                prefs.edit {
-                    putString(KEY_PKG, shellPkg)
-                    putString(KEY_CLS, shellCls)
-                }
+                LockStateManager.saveOriginalLauncher(context, shellPkg, shellCls)
                 return true
-            } else if (prefs.contains(KEY_PKG) && prefs.contains(KEY_CLS)) {
+            } else if (LockStateManager.getOriginalLauncher(context) != null) {
                 return true
             }
         }
 
-        // 策略 2: 备用方案，扫描已安装的 HOME Activity
+        // Strategy 2: Fallback by querying installed HOME activities
         val pm = context.packageManager
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
         val invalidPackages = setOf("android", "com.android.internal.app", "com.android.settings")
@@ -448,147 +421,14 @@ class LockViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         if (targetInfo != null) {
-            prefs.edit {
-                putString(KEY_PKG, targetInfo.activityInfo.packageName)
-                putString(KEY_CLS, targetInfo.activityInfo.name)
-            }
+            LockStateManager.saveOriginalLauncher(
+                context,
+                targetInfo.activityInfo.packageName,
+                targetInfo.activityInfo.name
+            )
             return true
         }
 
         return false
-    }
-
-    private fun enableNotificationListener() {
-        val myPackage = getApplication<Application>().packageName
-        val componentName = "$myPackage/${NotificationBlocker::class.java.name}"
-        viewModelScope.launch(Dispatchers.IO) {
-            if (ShizukuHelper.isShizukuAvailable() &&
-                ShizukuHelper.checkPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
-            ) {
-                ShizukuHelper.allowNotificationListener(componentName)
-            }
-        }
-    }
-
-    fun bringAppToFront() {
-        if (!isLocked) return
-        if (bringToFrontJob?.isActive == true) return
-
-        val context = getApplication<Application>()
-        val myPackage = context.packageName
-        val myActivity = "$myPackage.MainActivity"
-
-        bringToFrontJob = viewModelScope.launch(Dispatchers.IO) {
-            if (ShizukuHelper.isShizukuAvailable() &&
-                ShizukuHelper.checkPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
-            ) {
-                val setRes = ShizukuHelper.setDeviceLauncher(myPackage, myActivity)
-                if (!setRes.isSuccess()) {
-                    ShizukuHelper.setHomeRole(myPackage)
-                }
-                ShizukuHelper.forceStartHome(myPackage, myActivity)
-            }
-        }
-    }
-
-    private fun muteAll() {
-        val context = getApplication<Application>()
-        val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-        val streams = listOf(
-            AudioManager.STREAM_RING,
-            AudioManager.STREAM_NOTIFICATION,
-            AudioManager.STREAM_SYSTEM,
-            AudioManager.STREAM_MUSIC
-        )
-
-        prefs.edit {
-            streams.forEach { stream ->
-                val currentVol = am.getStreamVolume(stream)
-                if (!prefs.contains(KEY_VOL_PREFIX + stream)) {
-                    putInt(KEY_VOL_PREFIX + stream, currentVol)
-                }
-                try {
-                    am.setStreamVolume(stream, 0, 0)
-                } catch (e: SecurityException) {
-                    Log.w(TAG, "Cannot mute stream $stream (likely already in DND)", e)
-                } catch (e: Exception) {
-                    Log.w(TAG, "Unexpected error muting stream $stream", e)
-                }
-            }
-        }
-    }
-
-    private fun unmuteAll() {
-        val context = getApplication<Application>()
-        val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-        val streams = listOf(
-            AudioManager.STREAM_RING,
-            AudioManager.STREAM_NOTIFICATION,
-            AudioManager.STREAM_SYSTEM,
-            AudioManager.STREAM_MUSIC
-        )
-
-        prefs.edit {
-            streams.forEach { stream ->
-                val originalVol = prefs.getInt(KEY_VOL_PREFIX + stream, -1)
-                if (originalVol != -1) {
-                    try {
-                        am.setStreamVolume(stream, originalVol, 0)
-                    } catch (e: SecurityException) {
-                        Log.w(TAG, "Cannot restore volume for stream $stream", e)
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Unexpected error restoring volume for stream $stream", e)
-                    }
-                    remove(KEY_VOL_PREFIX + stream)
-                }
-            }
-        }
-    }
-
-    private fun enableDnd() {
-        val context = getApplication<Application>()
-        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val myPackage = context.packageName
-
-        dndJob?.cancel()
-        dndJob = viewModelScope.launch {
-            if (!nm.isNotificationPolicyAccessGranted) {
-                withContext(Dispatchers.IO) {
-                    if (ShizukuHelper.isShizukuAvailable() &&
-                        ShizukuHelper.checkPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
-                    ) {
-                        ShizukuHelper.grantNotificationPermission(myPackage)
-                    }
-                }
-            }
-
-            var retryCount = 0
-            while (!nm.isNotificationPolicyAccessGranted && retryCount < 10) {
-                delay(200L)
-                retryCount++
-            }
-
-            if (isLocked && nm.isNotificationPolicyAccessGranted) {
-                try {
-                    nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_PRIORITY)
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed to enable DND", e)
-                }
-            }
-        }
-    }
-
-    private fun disableDnd() {
-        val context = getApplication<Application>()
-        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        if (nm.isNotificationPolicyAccessGranted) {
-            try {
-                nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_ALL)
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed to disable DND", e)
-            }
-        }
     }
 }
