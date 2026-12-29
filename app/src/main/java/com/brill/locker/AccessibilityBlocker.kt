@@ -20,6 +20,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -34,6 +35,7 @@ class AccessibilityBlocker : AccessibilityService() {
         private const val SYSTEM_UI_PACKAGE = "com.android.systemui"
         private const val ANDROID_FRAMEWORK_PACKAGE = "android"
         private const val TIMER_TICK_MS = 500L
+        private const val SCHEDULE_CHECK_CHUNK_MS = 60_000L
         private const val BRING_TO_FRONT_THROTTLE_MS = 400L
 
         internal const val VOLUME_DIALOG_RESTORE_DELAY_MS = 4_000L
@@ -124,9 +126,13 @@ class AccessibilityBlocker : AccessibilityService() {
             return context != null && isKeyguardLocked(context)
         }
 
-        internal fun onLockStarted(unlockTimestamp: Long) {
+        internal fun notifyLockStarted(unlockTimestamp: Long) {
             isBlocking = true
             activeInstanceRef?.get()?.startLockEnforcement(unlockTimestamp)
+        }
+
+        internal fun onLockStarted(unlockTimestamp: Long) {
+            notifyLockStarted(unlockTimestamp)
         }
 
         internal fun onUnlockCleanup() {
@@ -140,6 +146,44 @@ class AccessibilityBlocker : AccessibilityService() {
                 if (service.isEffectivelyBlocking() && !shouldSuppressBringToFront(service)) {
                     service.setOverlayVisible(true)
                     service.bringMainActivityToFront(force = true)
+                }
+            }
+        }
+
+        fun notifyScheduleUpdated() {
+            val service = activeInstanceRef?.get() ?: return
+            service.runOnMainThread {
+                service.schedulePendingStartCheck()
+            }
+        }
+
+        fun triggerScheduledLockIfDue(context: Context): Job? {
+            val appContext = context.applicationContext
+            if (LockStateManager.isLockActive(appContext)) return null
+
+            val schedule = LockStateManager.getScheduledLock(appContext) ?: return null
+            val now = System.currentTimeMillis()
+            return when (LockStateManager.classifySchedule(schedule, now)) {
+                ScheduleStatus.ACTIVE -> {
+                    val service = activeInstanceRef?.get()
+                    if (service == null || !isServiceConnected) {
+                        // Service is not currently bound; keep the schedule persisted so
+                        // onServiceConnected() -> recoverLockStateIfNeeded() activates it cleanly once bound.
+                        return null
+                    }
+                    LockStateManager.activateLockNow(appContext, schedule.endTimestamp, service.serviceScope)
+                }
+
+                ScheduleStatus.PENDING -> {
+                    ScheduleAlarmManager.scheduleStartAlarm(appContext, schedule.startTimestamp)
+                    notifyScheduleUpdated()
+                    null
+                }
+
+                ScheduleStatus.EXPIRED -> {
+                    LockStateManager.clearScheduledLock(appContext)
+                    notifyScheduleUpdated()
+                    null
                 }
             }
         }
@@ -167,6 +211,10 @@ class AccessibilityBlocker : AccessibilityService() {
         if (isEffectivelyBlocking() && !isKeyguardLocked(this) && !isInAllowedEmergencyWindow) {
             setOverlayVisible(true)
         }
+    }
+
+    private val scheduledStartRunnable = Runnable {
+        schedulePendingStartCheck()
     }
 
     private val authoritativeTickRunnable = object : Runnable {
@@ -232,6 +280,7 @@ class AccessibilityBlocker : AccessibilityService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        cancelPendingStartCheck()
         stopLockEnforcement()
         if (activeInstanceRef?.get() === this) {
             activeInstanceRef = null
@@ -241,6 +290,7 @@ class AccessibilityBlocker : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        cancelPendingStartCheck()
         stopLockEnforcement()
         mainHandler.removeCallbacksAndMessages(null)
         if (activeInstanceRef?.get() === this) {
@@ -259,10 +309,12 @@ class AccessibilityBlocker : AccessibilityService() {
                 LockStateManager.restoreLockedSession(this, unlockTimestamp, now)
                 LockStateManager.muteAndSaveVolumes(this)
                 LockStateManager.enableDnd(this)
+                ScheduleAlarmManager.scheduleEndAlarm(this, unlockTimestamp)
                 startLockEnforcement(unlockTimestamp)
                 if (!isKeyguardLocked(this)) {
                     bringMainActivityToFront(force = true)
                 }
+                return
             }
             unlockTimestamp > 0L -> {
                 // Lock expired while device was powered off or service was stopped
@@ -273,10 +325,65 @@ class AccessibilityBlocker : AccessibilityService() {
                 removeOverlay()
             }
         }
+
+        // Recover any persisted scheduled lock (e.g., after device reboot)
+        val schedule = LockStateManager.getScheduledLock(this) ?: return
+        when (LockStateManager.classifySchedule(schedule, now)) {
+            ScheduleStatus.ACTIVE -> {
+                LockStateManager.activateLockNow(this, schedule.endTimestamp, serviceScope)
+            }
+
+            ScheduleStatus.PENDING -> {
+                ScheduleAlarmManager.scheduleStartAlarm(this, schedule.startTimestamp)
+                schedulePendingStartCheck()
+            }
+
+            ScheduleStatus.EXPIRED -> {
+                LockStateManager.clearScheduledLock(this)
+            }
+        }
+    }
+
+    private fun schedulePendingStartCheck() {
+        mainHandler.removeCallbacks(scheduledStartRunnable)
+        if (isEffectivelyBlocking()) return
+
+        val schedule = LockStateManager.getScheduledLock(this) ?: return
+        val now = System.currentTimeMillis()
+        when (LockStateManager.classifySchedule(schedule, now)) {
+            ScheduleStatus.ACTIVE -> {
+                LockStateManager.activateLockNow(this, schedule.endTimestamp, serviceScope)
+            }
+
+            ScheduleStatus.PENDING -> {
+                val delayMs = (schedule.startTimestamp - now)
+                    .coerceAtLeast(0L)
+                    .coerceAtMost(SCHEDULE_CHECK_CHUNK_MS)
+                mainHandler.postDelayed(scheduledStartRunnable, delayMs)
+            }
+
+            ScheduleStatus.EXPIRED -> {
+                LockStateManager.clearScheduledLock(this)
+            }
+        }
+    }
+
+    private fun cancelPendingStartCheck() {
+        mainHandler.removeCallbacks(scheduledStartRunnable)
+    }
+
+    private fun checkPendingScheduleIfDue() {
+        val schedule = LockStateManager.scheduledLockFlow.value ?: return
+        if (isEffectivelyBlocking()) return
+        val now = System.currentTimeMillis()
+        if (now >= schedule.startTimestamp) {
+            schedulePendingStartCheck()
+        }
     }
 
     private fun startLockEnforcement(unlockTimestamp: Long) {
         runOnMainThread {
+            cancelPendingStartCheck()
             isInAllowedEmergencyWindow = false
             cancelTransientRestore()
             val keyguardLocked = isKeyguardLocked(this)
@@ -353,6 +460,17 @@ class AccessibilityBlocker : AccessibilityService() {
             fontFeatureSettings = "tnum"
             gravity = Gravity.CENTER
             includeFontPadding = false
+            maxLines = 1
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            setAutoSizeTextTypeUniformWithConfiguration(
+                24,
+                timerTextSizeSp.toInt(),
+                2,
+                TypedValue.COMPLEX_UNIT_SP
+            )
         }
 
         val labelView = TextView(this).apply {
@@ -452,7 +570,12 @@ class AccessibilityBlocker : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event == null || !isEffectivelyBlocking()) return
+        if (event == null) return
+
+        // Lightweight O(1) check so pending scheduled locks fire promptly when device is awake
+        checkPendingScheduleIfDue()
+
+        if (!isEffectivelyBlocking()) return
 
         if (event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
 

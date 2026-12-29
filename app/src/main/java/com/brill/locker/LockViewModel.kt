@@ -1,9 +1,7 @@
 package com.brill.locker
 
 import android.app.Application
-import android.content.Intent
 import android.content.pm.PackageManager
-import android.os.Build
 import android.util.Log
 import android.widget.Toast
 import androidx.compose.runtime.getValue
@@ -16,7 +14,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
 
 class LockViewModel(application: Application) : AndroidViewModel(application) {
@@ -42,6 +39,15 @@ class LockViewModel(application: Application) : AndroidViewModel(application) {
     var isOobeCompleted by mutableStateOf(LockStateManager.isOobeCompleted(application))
         private set
 
+    var scheduledLock by mutableStateOf(LockStateManager.scheduledLockFlow.value)
+        private set
+
+    var secondsUntilScheduledStart by mutableLongStateOf(0L)
+        private set
+
+    var canScheduleExactAlarms by mutableStateOf(false)
+        private set
+
     private var _isShizukuStrictEnabled by mutableStateOf(true)
     val isShizukuStrictEnabled: Boolean
         get() = _isShizukuStrictEnabled
@@ -59,7 +65,7 @@ class LockViewModel(application: Application) : AndroidViewModel(application) {
         get() = if (isLocked) runningLockMode else effectiveMode
 
     private var fallbackTimerJob: Job? = null
-    private var dndJob: Job? = null
+    private var scheduledCountdownJob: Job? = null
     private var bringToFrontJob: Job? = null
     private var isStartingLock = false
 
@@ -91,6 +97,7 @@ class LockViewModel(application: Application) : AndroidViewModel(application) {
     companion object {
         private const val TAG = "LockViewModel"
         private const val SHIZUKU_PERMISSION_REQUEST_CODE = 0
+        private const val TICK_INTERVAL_MS = 500L
     }
 
     init {
@@ -142,12 +149,17 @@ class LockViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             LockStateManager.isLockedFlow.collect { locked ->
                 isLocked = locked
-                if (!locked) {
+                if (locked) {
+                    val unlockTs = LockStateManager.getUnlockTimestamp(getApplication())
+                    if (unlockTs > 0L && fallbackTimerJob?.isActive != true) {
+                        startFallbackTimer(unlockTs)
+                    }
+                    refreshStatus()
+                } else {
                     fallbackTimerJob?.cancel()
                     fallbackTimerJob = null
-                    dndJob?.cancel()
-                    dndJob = null
                 }
+                updateScheduledCountdownTicker()
             }
         }
         viewModelScope.launch {
@@ -160,18 +172,32 @@ class LockViewModel(application: Application) : AndroidViewModel(application) {
                 runningLockMode = mode
             }
         }
+        viewModelScope.launch {
+            LockStateManager.scheduledLockFlow.collect { schedule ->
+                scheduledLock = schedule
+                updateScheduledCountdownTicker()
+            }
+        }
     }
 
     fun refreshStatus() {
         val context = getApplication<Application>()
         isAccessibilityReady = AccessibilityBlocker.isServiceConnected
         isDndPermissionGranted = LockStateManager.isDndPermissionGranted(context)
+        canScheduleExactAlarms = ScheduleAlarmManager.canScheduleExactAlarms(context)
         val available = ShizukuHelper.isShizukuAvailable()
         isShizukuAvailable = available
         isShizukuPermissionGranted = if (available) {
             ShizukuHelper.checkPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
         } else {
             false
+        }
+
+        val currentSchedule = LockStateManager.getScheduledLock(context)
+        if (!isLocked && currentSchedule != null &&
+            System.currentTimeMillis() >= currentSchedule.startTimestamp
+        ) {
+            AccessibilityBlocker.triggerScheduledLockIfDue(context)
         }
     }
 
@@ -202,15 +228,36 @@ class LockViewModel(application: Application) : AndroidViewModel(application) {
             LockStateManager.restoreLockedSession(context, unlockTimestamp, now)
             LockStateManager.muteAndSaveVolumes(context)
             LockStateManager.enableDnd(context)
-            AccessibilityBlocker.onLockStarted(unlockTimestamp)
+            ScheduleAlarmManager.scheduleEndAlarm(context, unlockTimestamp)
+            AccessibilityBlocker.notifyLockStarted(unlockTimestamp)
             startFallbackTimer(unlockTimestamp)
+            return
         } else if (unlockTimestamp > 0L) {
             unlock()
+        }
+
+        val persistedSchedule = LockStateManager.getScheduledLock(context)
+        if (persistedSchedule != null) {
+            when (LockStateManager.classifySchedule(persistedSchedule, now)) {
+                ScheduleStatus.ACTIVE -> {
+                    AccessibilityBlocker.triggerScheduledLockIfDue(context)
+                }
+
+                ScheduleStatus.PENDING -> {
+                    ScheduleAlarmManager.scheduleStartAlarm(context, persistedSchedule.startTimestamp)
+                    AccessibilityBlocker.notifyScheduleUpdated()
+                    updateScheduledCountdownTicker()
+                }
+
+                ScheduleStatus.EXPIRED -> {
+                    LockStateManager.clearScheduledLock(context)
+                }
+            }
         }
     }
 
     fun startLock(minutes: Int) {
-        if (minutes <= 0 || isLocked || isStartingLock) return
+        if (minutes <= 0 || isLocked || isStartingLock || LockStateManager.isActivationInProgress) return
         val context = getApplication<Application>()
 
         if (!AccessibilityBlocker.isServiceConnected) {
@@ -220,103 +267,85 @@ class LockViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         isStartingLock = true
-        viewModelScope.launch {
-            try {
-                val (shizukuAvailableNow, shizukuGrantedNow) = withContext(Dispatchers.IO) {
-                    val available = ShizukuHelper.isShizukuAvailable()
-                    val granted = available && ShizukuHelper.checkPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
-                    available to granted
+        val unlockTimestamp = System.currentTimeMillis() + minutes * 60_000L
+        val job = LockStateManager.activateLockNow(context, unlockTimestamp, viewModelScope)
+        if (job == null) {
+            isStartingLock = false
+        } else {
+            job.invokeOnCompletion {
+                viewModelScope.launch {
+                    isStartingLock = false
+                    refreshStatus()
                 }
-                isShizukuAvailable = shizukuAvailableNow
-                isShizukuPermissionGranted = shizukuGrantedNow
-
-                val targetMode = LockStateManager.resolveEffectiveMode(
-                    shizukuStrictEnabled = isShizukuStrictEnabled,
-                    shizukuAvailable = shizukuAvailableNow,
-                    shizukuGranted = shizukuGrantedNow
-                )
-
-                var activeMode = LockMode.ACCESSIBILITY
-                var dndGrantedViaShizuku = false
-
-                if (targetMode == LockMode.SHIZUKU_STRICT) {
-                    val myPackage = context.packageName
-                    val homeAliasComponent = "$myPackage.HomeAlias"
-
-                    // Auto-grant DND via Shizuku if not already granted
-                    if (!LockStateManager.isDndPermissionGranted(context)) {
-                        val grantRes = withContext(Dispatchers.IO) {
-                            ShizukuHelper.grantNotificationPermission(myPackage)
-                        }
-                        dndGrantedViaShizuku = grantRes.isSuccess()
-                    }
-
-                    val savedLauncher = saveOriginalLauncherToPrefs()
-                    if (savedLauncher) {
-                        val strictActivated = withContext(Dispatchers.IO) {
-                            val aliasEnabled = LockStateManager.setHomeAliasEnabled(context, true)
-                            if (!aliasEnabled) {
-                                false
-                            } else {
-                                val setLauncherRes =
-                                    ShizukuHelper.setDeviceLauncher(myPackage, homeAliasComponent)
-                                if (setLauncherRes.isSuccess()) {
-                                    true
-                                } else {
-                                    ShizukuHelper.setHomeRole(myPackage).isSuccess()
-                                }
-                            }
-                        }
-
-                        if (strictActivated) {
-                            activeMode = LockMode.SHIZUKU_STRICT
-                        } else {
-                            // Seamlessly fall back to Pure Accessibility Mode
-                            LockStateManager.setHomeAliasEnabled(context, false)
-                            activeMode = LockMode.ACCESSIBILITY
-                        }
-                    }
-                }
-
-                val unlockTimestamp = System.currentTimeMillis() + minutes * 60_000L
-                LockStateManager.beginLockSession(context, unlockTimestamp, activeMode)
-                LockStateManager.muteAndSaveVolumes(context)
-
-                applyDndIfAvailable(dndGrantedViaShizuku)
-
-                AccessibilityBlocker.onLockStarted(unlockTimestamp)
-                startFallbackTimer(unlockTimestamp)
-            } finally {
-                isStartingLock = false
             }
         }
     }
 
-    private fun applyDndIfAvailable(dndGrantedViaShizuku: Boolean) {
+    fun scheduleLock(startHour: Int, startMinute: Int, endHour: Int, endMinute: Int) {
         val context = getApplication<Application>()
-        dndJob?.cancel()
-        dndJob = null
+        if (isLocked || isStartingLock || LockStateManager.isActivationInProgress || LockStateManager.isLockActive(context)) return
 
-        if (LockStateManager.isDndPermissionGranted(context)) {
-            isDndPermissionGranted = true
-            LockStateManager.enableDnd(context)
+        if (!AccessibilityBlocker.isServiceConnected) {
+            refreshStatus()
+            Toast.makeText(context, "请先开启无障碍服务", Toast.LENGTH_SHORT).show()
             return
         }
 
-        if (!dndGrantedViaShizuku) {
+        val schedule = LockStateManager.computeScheduleWindow(
+            startHour = startHour,
+            startMinute = startMinute,
+            endHour = endHour,
+            endMinute = endMinute
+        )
+        if (schedule == null) {
+            Toast.makeText(context, "结束时间不能与开始时间相同", Toast.LENGTH_SHORT).show()
             return
         }
 
-        dndJob = viewModelScope.launch {
-            var retries = 0
-            while (!LockStateManager.isDndPermissionGranted(context) && retries < 10) {
-                delay(200L)
-                retries++
-            }
-            val granted = LockStateManager.isDndPermissionGranted(context)
-            isDndPermissionGranted = granted
-            if (isLocked && granted) {
-                LockStateManager.enableDnd(context)
+        LockStateManager.saveScheduledLock(context, schedule)
+        ScheduleAlarmManager.scheduleStartAlarm(context, schedule.startTimestamp)
+        AccessibilityBlocker.notifyScheduleUpdated()
+        Toast.makeText(context, "已设定定时专注", Toast.LENGTH_SHORT).show()
+    }
+
+    fun cancelScheduledLock() {
+        val context = getApplication<Application>()
+        if (isLocked || isStartingLock || LockStateManager.isActivationInProgress || LockStateManager.isLockActive(context)) return
+        if (scheduledLock == null && LockStateManager.getScheduledLock(context) == null) return
+
+        LockStateManager.clearScheduledLock(context)
+        AccessibilityBlocker.notifyScheduleUpdated()
+        Toast.makeText(context, "已取消定时", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun updateScheduledCountdownTicker() {
+        val currentSchedule = scheduledLock
+        if (currentSchedule == null || isLocked) {
+            scheduledCountdownJob?.cancel()
+            scheduledCountdownJob = null
+            secondsUntilScheduledStart = 0L
+            return
+        }
+
+        scheduledCountdownJob?.cancel()
+        scheduledCountdownJob = viewModelScope.launch {
+            val context = getApplication<Application>()
+            while (true) {
+                val activeSchedule = scheduledLock
+                if (activeSchedule == null || isLocked) {
+                    secondsUntilScheduledStart = 0L
+                    break
+                }
+
+                val remainingMillis = activeSchedule.startTimestamp - System.currentTimeMillis()
+                val remainingSeconds = LockStateManager.calculateRemainingSeconds(remainingMillis)
+                secondsUntilScheduledStart = remainingSeconds
+
+                if (remainingMillis <= 0L) {
+                    AccessibilityBlocker.triggerScheduledLockIfDue(context)
+                }
+
+                delay(TICK_INTERVAL_MS)
             }
         }
     }
@@ -336,7 +365,7 @@ class LockViewModel(application: Application) : AndroidViewModel(application) {
                         LockStateManager.calculateRemainingSeconds(remainingMillis)
                     )
                 }
-                delay(500L)
+                delay(TICK_INTERVAL_MS)
             }
         }
     }
@@ -344,8 +373,6 @@ class LockViewModel(application: Application) : AndroidViewModel(application) {
     fun unlock() {
         fallbackTimerJob?.cancel()
         fallbackTimerJob = null
-        dndJob?.cancel()
-        dndJob = null
         bringToFrontJob?.cancel()
         bringToFrontJob = null
 
@@ -380,67 +407,5 @@ class LockViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
-    }
-
-    private suspend fun saveOriginalLauncherToPrefs(): Boolean {
-        val context = getApplication<Application>()
-
-        // Strategy 1: Read current default HOME activity directly via Shizuku shell
-        val shellResult = withContext(Dispatchers.IO) {
-            if (ShizukuHelper.isShizukuAvailable() &&
-                ShizukuHelper.checkPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
-            ) {
-                ShizukuHelper.getHomeActivityFromShell()
-            } else {
-                null
-            }
-        }
-
-        if (shellResult != null) {
-            val (shellPkg, shellCls) = shellResult
-            if (shellPkg != context.packageName) {
-                LockStateManager.saveOriginalLauncher(context, shellPkg, shellCls)
-                return true
-            } else if (LockStateManager.getOriginalLauncher(context) != null) {
-                return true
-            }
-        }
-
-        // Strategy 2: Fallback by querying installed HOME activities
-        val pm = context.packageManager
-        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-        val invalidPackages = setOf("android", "com.android.internal.app", "com.android.settings")
-
-        val allHomeApps = withContext(Dispatchers.IO) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                pm.queryIntentActivities(
-                    intent,
-                    PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_ALL.toLong())
-                )
-            } else {
-                @Suppress("DEPRECATION")
-                pm.queryIntentActivities(intent, PackageManager.MATCH_ALL)
-            }
-        }
-
-        val targetInfo = allHomeApps.firstOrNull {
-            it.activityInfo.packageName == "com.microsoft.launcher"
-        } ?: allHomeApps.firstOrNull {
-            val pkg = it.activityInfo.packageName
-            pkg != context.packageName &&
-                pkg !in invalidPackages &&
-                pkg != "com.android.launcher"
-        }
-
-        if (targetInfo != null) {
-            LockStateManager.saveOriginalLauncher(
-                context,
-                targetInfo.activityInfo.packageName,
-                targetInfo.activityInfo.name
-            )
-            return true
-        }
-
-        return false
     }
 }

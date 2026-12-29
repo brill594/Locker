@@ -2,9 +2,12 @@ package com.brill.locker
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.time.ZoneId
+import java.time.ZonedDateTime
 
 class LockerCoreUnitTest {
 
@@ -274,6 +277,8 @@ class LockerCoreUnitTest {
         assertEquals("10 : 00", formatCountdown(600L))
         assertEquals("120 : 00", formatCountdown(7200L))
         assertEquals("10 : 00", LockStateManager.formatCountdown(600L))
+        assertEquals("480 : 00", LockStateManager.formatCountdown(8 * 3600L))
+        assertEquals("1439 : 59", LockStateManager.formatCountdown(24 * 3600L - 1L))
     }
 
     // --- OOBE step navigation & destination routing tests ---
@@ -317,5 +322,174 @@ class LockerCoreUnitTest {
             AppDestination.SETUP,
             resolveAppDestination(isLocked = false, isOobeCompleted = true)
         )
+    }
+
+    // --- LockStateManager.computeScheduleWindow & classifySchedule tests ---
+
+    @Test
+    fun computeScheduleWindow_sameDayFutureStartAndEnd() {
+        val zone = ZoneId.of("Asia/Shanghai")
+        val now = ZonedDateTime.of(2026, 5, 1, 10, 0, 0, 0, zone).toInstant().toEpochMilli()
+
+        val result = LockStateManager.computeScheduleWindow(
+            startHour = 14,
+            startMinute = 15,
+            endHour = 15,
+            endMinute = 45,
+            nowMillis = now,
+            zoneId = zone
+        )
+
+        assertNotNull(result)
+        val expectedStart = ZonedDateTime.of(2026, 5, 1, 14, 15, 0, 0, zone).toInstant().toEpochMilli()
+        val expectedEnd = ZonedDateTime.of(2026, 5, 1, 15, 45, 0, 0, zone).toInstant().toEpochMilli()
+        assertEquals(expectedStart, result!!.startTimestamp)
+        assertEquals(expectedEnd, result.endTimestamp)
+        assertEquals(14, result.startHour)
+        assertEquals(15, result.startMinute)
+        assertEquals(15, result.endHour)
+        assertEquals(45, result.endMinute)
+    }
+
+    @Test
+    fun computeScheduleWindow_overnightEndAdvancesToNextDay() {
+        val zone = ZoneId.of("Asia/Shanghai")
+        val now = ZonedDateTime.of(2026, 5, 1, 22, 0, 0, 0, zone).toInstant().toEpochMilli()
+
+        val result = LockStateManager.computeScheduleWindow(
+            startHour = 23,
+            startMinute = 0,
+            endHour = 0,
+            endMinute = 30,
+            nowMillis = now,
+            zoneId = zone
+        )
+
+        assertNotNull(result)
+        val expectedStart = ZonedDateTime.of(2026, 5, 1, 23, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val expectedEnd = ZonedDateTime.of(2026, 5, 2, 0, 30, 0, 0, zone).toInstant().toEpochMilli()
+        assertEquals(expectedStart, result!!.startTimestamp)
+        assertEquals(expectedEnd, result.endTimestamp)
+        assertEquals(90 * 60_000L, result.endTimestamp - result.startTimestamp)
+    }
+
+    @Test
+    fun computeScheduleWindow_pastOrEqualStartRollsToTomorrow() {
+        val zone = ZoneId.of("Asia/Shanghai")
+        val nowAfterStart = ZonedDateTime.of(2026, 5, 1, 15, 0, 0, 0, zone).toInstant().toEpochMilli()
+
+        val pastResult = LockStateManager.computeScheduleWindow(
+            startHour = 14,
+            startMinute = 0,
+            endHour = 15,
+            endMinute = 30,
+            nowMillis = nowAfterStart,
+            zoneId = zone
+        )
+
+        assertNotNull(pastResult)
+        assertEquals(
+            ZonedDateTime.of(2026, 5, 2, 14, 0, 0, 0, zone).toInstant().toEpochMilli(),
+            pastResult!!.startTimestamp
+        )
+        assertEquals(
+            ZonedDateTime.of(2026, 5, 2, 15, 30, 0, 0, zone).toInstant().toEpochMilli(),
+            pastResult.endTimestamp
+        )
+
+        // Exact-now start must also roll to tomorrow (startMillis <= nowMillis)
+        val exactStartNow = ZonedDateTime.of(2026, 5, 1, 14, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val exactResult = LockStateManager.computeScheduleWindow(
+            startHour = 14,
+            startMinute = 0,
+            endHour = 15,
+            endMinute = 0,
+            nowMillis = exactStartNow,
+            zoneId = zone
+        )
+
+        assertNotNull(exactResult)
+        assertEquals(
+            ZonedDateTime.of(2026, 5, 2, 14, 0, 0, 0, zone).toInstant().toEpochMilli(),
+            exactResult!!.startTimestamp
+        )
+        assertEquals(
+            ZonedDateTime.of(2026, 5, 2, 15, 0, 0, 0, zone).toInstant().toEpochMilli(),
+            exactResult.endTimestamp
+        )
+    }
+
+    @Test
+    fun computeScheduleWindow_pastStartWithOvernightEndRollsBothDays() {
+        val zone = ZoneId.of("Asia/Shanghai")
+        val now = ZonedDateTime.of(2026, 5, 1, 23, 30, 0, 0, zone).toInstant().toEpochMilli()
+
+        val result = LockStateManager.computeScheduleWindow(
+            startHour = 23,
+            startMinute = 0,
+            endHour = 0,
+            endMinute = 30,
+            nowMillis = now,
+            zoneId = zone
+        )
+
+        assertNotNull(result)
+        assertEquals(
+            ZonedDateTime.of(2026, 5, 2, 23, 0, 0, 0, zone).toInstant().toEpochMilli(),
+            result!!.startTimestamp
+        )
+        assertEquals(
+            ZonedDateTime.of(2026, 5, 3, 0, 30, 0, 0, zone).toInstant().toEpochMilli(),
+            result.endTimestamp
+        )
+    }
+
+    @Test
+    fun computeScheduleWindow_equalStartAndEndReturnsNull() {
+        val zone = ZoneId.of("UTC")
+        val now = ZonedDateTime.of(2026, 5, 1, 10, 0, 0, 0, zone).toInstant().toEpochMilli()
+
+        assertNull(LockStateManager.computeScheduleWindow(12, 0, 12, 0, now, zone))
+        assertNull(LockStateManager.computeScheduleWindow(0, 0, 0, 0, now, zone))
+        assertNull(LockStateManager.computeScheduleWindow(23, 59, 23, 59, now, zone))
+    }
+
+    @Test
+    fun computeScheduleWindow_invalidHourOrMinuteReturnsNull() {
+        val zone = ZoneId.of("UTC")
+        val now = ZonedDateTime.of(2026, 5, 1, 10, 0, 0, 0, zone).toInstant().toEpochMilli()
+
+        assertNull(LockStateManager.computeScheduleWindow(-1, 0, 12, 0, now, zone))
+        assertNull(LockStateManager.computeScheduleWindow(24, 0, 12, 0, now, zone))
+        assertNull(LockStateManager.computeScheduleWindow(10, -1, 12, 0, now, zone))
+        assertNull(LockStateManager.computeScheduleWindow(10, 60, 12, 0, now, zone))
+        assertNull(LockStateManager.computeScheduleWindow(10, 0, -1, 0, now, zone))
+        assertNull(LockStateManager.computeScheduleWindow(10, 0, 24, 0, now, zone))
+        assertNull(LockStateManager.computeScheduleWindow(10, 0, 12, -1, now, zone))
+        assertNull(LockStateManager.computeScheduleWindow(10, 0, 12, 60, now, zone))
+    }
+
+    @Test
+    fun classifySchedule_distinguishesPendingActiveAndExpired() {
+        val start = 1_700_000_000_000L
+        val end = start + 3_600_000L
+        val schedule = ScheduledLock(
+            startTimestamp = start,
+            endTimestamp = end,
+            startHour = 22,
+            startMinute = 0,
+            endHour = 23,
+            endMinute = 0
+        )
+
+        assertEquals(ScheduleStatus.PENDING, LockStateManager.classifySchedule(schedule, start - 1L))
+        assertEquals(ScheduleStatus.ACTIVE, LockStateManager.classifySchedule(schedule, start))
+        assertEquals(ScheduleStatus.ACTIVE, LockStateManager.classifySchedule(schedule, start + 1_800_000L))
+        assertEquals(ScheduleStatus.ACTIVE, LockStateManager.classifySchedule(schedule, end - 1L))
+        assertEquals(ScheduleStatus.EXPIRED, LockStateManager.classifySchedule(schedule, end))
+        assertEquals(ScheduleStatus.EXPIRED, LockStateManager.classifySchedule(schedule, end + 60_000L))
+
+        val malformed = schedule.copy(endTimestamp = start)
+        assertEquals(ScheduleStatus.EXPIRED, LockStateManager.classifySchedule(malformed, start - 1_000L))
     }
 }
